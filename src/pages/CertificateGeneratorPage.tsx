@@ -18,6 +18,10 @@ import {
   Check,
   Settings2,
   Type,
+  ArrowUp,
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
 } from 'lucide-react';
 import { useEventContext } from '../context/EventContext';
 import { ParserService, ParseResult } from '../services/parserService';
@@ -74,6 +78,7 @@ export const CertificateGeneratorPage: React.FC = () => {
     },
   ]);
   const [selectedFieldId, setSelectedFieldId] = useState<string>('name');
+  const [nudgeStep, setNudgeStep] = useState<number>(0.5);
 
   // Generation & Status state
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
@@ -202,15 +207,15 @@ export const CertificateGeneratorPage: React.FC = () => {
     }
   };
 
-  // Handle Click on Preview Canvas to position active text field
+  // Handle Click on Preview Canvas to position active text field (0.1% precision)
   const handlePreviewClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!previewContainerRef.current || !selectedFieldId) return;
     const rect = previewContainerRef.current.getBoundingClientRect();
     const clickX = e.clientX - rect.left;
     const clickY = e.clientY - rect.top;
 
-    const xPercent = Math.round((clickX / rect.width) * 100);
-    const yPercent = Math.round((clickY / rect.height) * 100);
+    const xPercent = Math.round((clickX / rect.width) * 1000) / 10;
+    const yPercent = Math.round((clickY / rect.height) * 1000) / 10;
 
     setFieldConfigs((prev) =>
       prev.map((f) =>
@@ -224,6 +229,45 @@ export const CertificateGeneratorPage: React.FC = () => {
       )
     );
   };
+
+  // Nudge active field using direction arrows (on-screen D-pad or keyboard)
+  const nudgeSelectedField = (dx: number, dy: number) => {
+    if (!selectedFieldId) return;
+    setFieldConfigs((prev) =>
+      prev.map((f) => {
+        if (f.id !== selectedFieldId) return f;
+        const nextX = Math.max(0, Math.min(100, Math.round((f.xPercent + dx) * 10) / 10));
+        const nextY = Math.max(0, Math.min(100, Math.round((f.yPercent + dy) * 10) / 10));
+        return { ...f, xPercent: nextX, yPercent: nextY };
+      })
+    );
+  };
+
+  // Keyboard Arrow Key Support (Shift + Arrow moves faster by 2%)
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (!selectedFieldId || !templateFile) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      const step = e.shiftKey ? 2 : nudgeStep;
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        nudgeSelectedField(-step, 0);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        nudgeSelectedField(step, 0);
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        nudgeSelectedField(0, -step);
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        nudgeSelectedField(0, step);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [selectedFieldId, templateFile, nudgeStep]);
 
   // Field Config Helpers
   const updateSelectedField = (key: keyof TextFieldConfig, value: any) => {
@@ -886,7 +930,7 @@ export const CertificateGeneratorPage: React.FC = () => {
                   if (field.alignment === 'right') alignClass = '-translate-x-full';
 
                   const screenScale = previewCanvasWidth / 1000;
-                  const calculatedPreviewFontSize = Math.max(10, Math.round((field.fontSize || 32) * screenScale));
+                  const calculatedPreviewFontSize = Math.max(6, (field.fontSize || 32) * screenScale);
                   const fontObj = getFontById(field.fontFamily || 'great_vibes');
 
                   return (
@@ -900,14 +944,14 @@ export const CertificateGeneratorPage: React.FC = () => {
                         left: `${field.xPercent}%`,
                         top: `${field.yPercent}%`,
                       }}
-                      className={`absolute -translate-y-1/2 ${alignClass} cursor-pointer group transition-all duration-75`}
+                      className={`absolute -translate-y-1/2 ${alignClass} cursor-pointer group`}
                     >
-                      {/* Active highlight frame */}
+                      {/* Active highlight frame (no vertical padding so center matches PDF exactly) */}
                       <div
-                        className={`relative px-2 py-0.5 rounded transition-all ${
+                        className={`relative rounded transition-all leading-none ${
                           isSelected
-                            ? 'ring-2 ring-cyan-400 bg-cyan-500/10 shadow-lg'
-                            : 'hover:ring-1 hover:ring-slate-400/50'
+                            ? 'outline outline-2 outline-cyan-400 bg-cyan-500/10 shadow-lg'
+                            : 'hover:outline hover:outline-1 hover:outline-slate-400/60'
                         }`}
                       >
                         <span
@@ -917,6 +961,8 @@ export const CertificateGeneratorPage: React.FC = () => {
                             fontFamily: fontObj.cssFamily,
                             fontWeight: field.fontStyle === 'bold' ? 'bold' : 'normal',
                             fontStyle: field.fontStyle === 'italic' ? 'italic' : 'normal',
+                            lineHeight: 1,
+                            display: 'inline-block',
                           }}
                           className="whitespace-nowrap drop-shadow-sm"
                         >
@@ -1186,40 +1232,132 @@ export const CertificateGeneratorPage: React.FC = () => {
                     </div>
                   </div>
 
-                  {/* Positioning Sliders */}
-                  <div className="space-y-2 pt-2">
+                  {/* Positioning Sliders + Exact Direction Arrow Pad */}
+                  <div className="space-y-3 pt-2">
                     <div>
-                      <div className="flex justify-between text-slate-400 mb-1">
+                      <div className="flex justify-between items-center text-slate-400 mb-1">
                         <span>Horizontal Position (X %):</span>
-                        <span className="text-cyan-400 font-medium">{selectedFieldConfig.xPercent}%</span>
+                        <input
+                          type="number"
+                          min="0"
+                          max="100"
+                          step="0.1"
+                          value={selectedFieldConfig.xPercent}
+                          onChange={(e) =>
+                            updateSelectedField(
+                              'xPercent',
+                              Math.max(0, Math.min(100, parseFloat(e.target.value) || 0))
+                            )
+                          }
+                          className="w-16 bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 text-right text-cyan-400 font-medium focus:border-cyan-500 focus:outline-none"
+                        />
                       </div>
                       <input
                         type="range"
                         min="0"
                         max="100"
+                        step="0.1"
                         value={selectedFieldConfig.xPercent}
                         onChange={(e) =>
-                          updateSelectedField('xPercent', parseInt(e.target.value) || 0)
+                          updateSelectedField('xPercent', parseFloat(e.target.value) || 0)
                         }
                         className="w-full accent-cyan-500 cursor-pointer"
                       />
                     </div>
 
                     <div>
-                      <div className="flex justify-between text-slate-400 mb-1">
+                      <div className="flex justify-between items-center text-slate-400 mb-1">
                         <span>Vertical Position (Y %):</span>
-                        <span className="text-cyan-400 font-medium">{selectedFieldConfig.yPercent}%</span>
+                        <input
+                          type="number"
+                          min="0"
+                          max="100"
+                          step="0.1"
+                          value={selectedFieldConfig.yPercent}
+                          onChange={(e) =>
+                            updateSelectedField(
+                              'yPercent',
+                              Math.max(0, Math.min(100, parseFloat(e.target.value) || 0))
+                            )
+                          }
+                          className="w-16 bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 text-right text-cyan-400 font-medium focus:border-cyan-500 focus:outline-none"
+                        />
                       </div>
                       <input
                         type="range"
                         min="0"
                         max="100"
+                        step="0.1"
                         value={selectedFieldConfig.yPercent}
                         onChange={(e) =>
-                          updateSelectedField('yPercent', parseInt(e.target.value) || 0)
+                          updateSelectedField('yPercent', parseFloat(e.target.value) || 0)
                         }
                         className="w-full accent-cyan-500 cursor-pointer"
                       />
+                    </div>
+
+                    {/* Fine-Adjust Direction Arrows */}
+                    <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3 space-y-2">
+                      <div className="flex items-center justify-between text-[11px] text-slate-400">
+                        <span>Move with Arrows:</span>
+                        <div className="flex items-center gap-1">
+                          <span className="text-slate-500">Step:</span>
+                          {[0.1, 0.5, 1, 2].map((s) => (
+                            <button
+                              key={s}
+                              type="button"
+                              onClick={() => setNudgeStep(s)}
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                                nudgeStep === s
+                                  ? 'bg-cyan-500 text-slate-950'
+                                  : 'bg-slate-800 text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              {s}%
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-1.5 w-32 mx-auto">
+                        <div />
+                        <button
+                          type="button"
+                          onClick={() => nudgeSelectedField(0, -nudgeStep)}
+                          title="Move Up (↑)"
+                          className="h-8 rounded-lg bg-slate-800 hover:bg-cyan-500 hover:text-slate-950 text-slate-200 flex items-center justify-center border border-slate-700 transition-colors"
+                        >
+                          <ArrowUp className="h-4 w-4" />
+                        </button>
+                        <div />
+                        <button
+                          type="button"
+                          onClick={() => nudgeSelectedField(-nudgeStep, 0)}
+                          title="Move Left (←)"
+                          className="h-8 rounded-lg bg-slate-800 hover:bg-cyan-500 hover:text-slate-950 text-slate-200 flex items-center justify-center border border-slate-700 transition-colors"
+                        >
+                          <ArrowLeft className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => nudgeSelectedField(0, nudgeStep)}
+                          title="Move Down (↓)"
+                          className="h-8 rounded-lg bg-slate-800 hover:bg-cyan-500 hover:text-slate-950 text-slate-200 flex items-center justify-center border border-slate-700 transition-colors"
+                        >
+                          <ArrowDown className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => nudgeSelectedField(nudgeStep, 0)}
+                          title="Move Right (→)"
+                          className="h-8 rounded-lg bg-slate-800 hover:bg-cyan-500 hover:text-slate-950 text-slate-200 flex items-center justify-center border border-slate-700 transition-colors"
+                        >
+                          <ArrowRight className="h-4 w-4" />
+                        </button>
+                      </div>
+                      <p className="text-[10px] text-slate-500 text-center">
+                        Tip: Use keyboard arrow keys too (Shift + Arrow = 2%)
+                      </p>
                     </div>
                   </div>
 

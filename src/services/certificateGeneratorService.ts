@@ -353,7 +353,7 @@ export class CertificateGeneratorService {
 
           const fontConfig = getFontById(field.fontFamily || 'great_vibes');
           const baseFontSize = field.fontSize || 32;
-          const effectiveFontSize = Math.max(12, Math.round(baseFontSize * resolutionScale));
+          const effectiveFontSize = Math.max(6, baseFontSize * resolutionScale);
 
           const fontStyleStr =
             field.fontStyle === 'bold' ? 'bold ' : field.fontStyle === 'italic' ? 'italic ' : '';
@@ -413,21 +413,21 @@ export class CertificateGeneratorService {
 
       const font = fontCache[cacheKey];
       const baseFontSize = field.fontSize || 32;
-      const effectiveFontSize = Math.max(12, Math.round(baseFontSize * resolutionScale));
+      const effectiveFontSize = Math.max(6, baseFontSize * resolutionScale);
 
       const textWidth = font.widthOfTextAtSize(textValue, effectiveFontSize);
       const color = this.hexToRgb(field.fontColor || '#000000');
 
       let x = (field.xPercent / 100) * width;
-      let y = height - (field.yPercent / 100) * height;
+      // Use exact cap/ascent height (without descender) so vertical center matches preview DOM & Canvas overlay
+      const capHeight = font.heightAtSize(effectiveFontSize, { descender: false });
+      let y = height - (field.yPercent / 100) * height - capHeight / 2;
 
       if (field.alignment === 'center') {
         x = x - textWidth / 2;
       } else if (field.alignment === 'right') {
         x = x - textWidth;
       }
-
-      y = y - effectiveFontSize / 3;
 
       page.drawText(textValue, {
         x,
