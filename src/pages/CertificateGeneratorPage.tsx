@@ -44,6 +44,7 @@ export const CertificateGeneratorPage: React.FC = () => {
     height: 1080,
   });
   const [templateInfo, setTemplateInfo] = useState<TemplateInfo | null>(null);
+  const [activePageNumber, setActivePageNumber] = useState<number>(1);
   const [previewCanvasWidth, setPreviewCanvasWidth] = useState<number>(768);
 
   // Data File State
@@ -129,6 +130,7 @@ export const CertificateGeneratorPage: React.FC = () => {
         setTemplateType('pdf');
         setTemplateDimensions({ width: info.width, height: info.height });
         setTemplateInfo(info);
+        setActivePageNumber(1);
         // Always wrap in explicit application/pdf Blob so browser PDF viewer renders it even if file.type is empty/wrong
         const pdfBlob = new Blob([arrayBuffer], { type: 'application/pdf' });
         const pdfDataUrl = URL.createObjectURL(pdfBlob);
@@ -160,6 +162,7 @@ export const CertificateGeneratorPage: React.FC = () => {
           orientation,
           pageSizeLabel: `${orientation} Image`,
         });
+        setActivePageNumber(1);
         setTemplateDataUrl(url);
       }
     } catch (err: any) {
@@ -234,6 +237,7 @@ export const CertificateGeneratorPage: React.FC = () => {
       id: newId,
       label: `Field ${fieldConfigs.length + 1}`,
       columnKey: parsedData?.headers[0] || '',
+      pageNumber: activePageNumber,
       xPercent: 50,
       yPercent: 60,
       fontSize: 20,
@@ -359,6 +363,23 @@ export const CertificateGeneratorPage: React.FC = () => {
 
   const selectedFieldConfig = fieldConfigs.find((f) => f.id === selectedFieldId);
 
+  const totalPages = templateType === 'pdf' ? templateInfo?.pageCount || 1 : 1;
+  const activePageInfo =
+    templateType === 'pdf' && templateInfo?.pages
+      ? templateInfo.pages[activePageNumber - 1] || templateInfo.pages[0]
+      : null;
+
+  // Keep preview aspect ratio synced with the currently active page (for mixed-size multi-page PDFs)
+  useEffect(() => {
+    if (activePageInfo) {
+      setTemplateDimensions((prev) =>
+        prev.width === activePageInfo.width && prev.height === activePageInfo.height
+          ? prev
+          : { width: activePageInfo.width, height: activePageInfo.height }
+      );
+    }
+  }, [activePageInfo]);
+
   const progressPercentage =
     generationProgress.total > 0
       ? Math.round((generationProgress.current / generationProgress.total) * 100)
@@ -417,7 +438,7 @@ export const CertificateGeneratorPage: React.FC = () => {
                           {' '}• {templateInfo.pageSizeLabel} ({Math.round(templateInfo.width)} × {Math.round(templateInfo.height)}
                           {templateInfo.type === 'pdf' ? ' pt' : ' px'})
                           {templateInfo.rotation > 0 ? ` • Rotated ${templateInfo.rotation}°` : ''}
-                          {templateInfo.pageCount > 1 ? ` • ${templateInfo.pageCount} pages (using page 1)` : ''}
+                          {templateInfo.pageCount > 1 ? ` • ${templateInfo.pageCount} pages` : ''}
                         </>
                       )}
                     </p>
@@ -712,32 +733,56 @@ export const CertificateGeneratorPage: React.FC = () => {
                 </span>
               </div>
 
-              {/* Row Navigator */}
-              {parsedData && parsedData.rawRows.length > 0 && (
-                <div className="flex items-center gap-2 bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 text-xs text-slate-300">
-                  <button
-                    onClick={() => setSelectedRowIndex((prev) => Math.max(0, prev - 1))}
-                    disabled={selectedRowIndex === 0}
-                    className="hover:text-cyan-400 disabled:opacity-30 transition-colors"
-                  >
-                    <ChevronLeft className="h-4 w-4" />
-                  </button>
-                  <span className="font-medium text-slate-200">
-                    Row {selectedRowIndex + 1} of {parsedData.rawRows.length}
-                  </span>
-                  <button
-                    onClick={() =>
-                      setSelectedRowIndex((prev) =>
-                        Math.min(parsedData.rawRows.length - 1, prev + 1)
-                      )
-                    }
-                    disabled={selectedRowIndex === parsedData.rawRows.length - 1}
-                    className="hover:text-cyan-400 disabled:opacity-30 transition-colors"
-                  >
-                    <ChevronRight className="h-4 w-4" />
-                  </button>
-                </div>
-              )}
+              {/* Page & Row Navigators */}
+              <div className="flex flex-wrap items-center gap-2">
+                {templateType === 'pdf' && totalPages > 1 && (
+                  <div className="flex items-center gap-2 bg-slate-950 border border-cyan-500/30 rounded-xl px-3 py-1.5 text-xs text-slate-300">
+                    <button
+                      onClick={() => setActivePageNumber((prev) => Math.max(1, prev - 1))}
+                      disabled={activePageNumber === 1}
+                      className="hover:text-cyan-400 disabled:opacity-30 transition-colors"
+                    >
+                      <ChevronLeft className="h-4 w-4" />
+                    </button>
+                    <span className="font-medium text-cyan-300">
+                      Page {activePageNumber} of {totalPages}
+                    </span>
+                    <button
+                      onClick={() => setActivePageNumber((prev) => Math.min(totalPages, prev + 1))}
+                      disabled={activePageNumber === totalPages}
+                      className="hover:text-cyan-400 disabled:opacity-30 transition-colors"
+                    >
+                      <ChevronRight className="h-4 w-4" />
+                    </button>
+                  </div>
+                )}
+
+                {parsedData && parsedData.rawRows.length > 0 && (
+                  <div className="flex items-center gap-2 bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 text-xs text-slate-300">
+                    <button
+                      onClick={() => setSelectedRowIndex((prev) => Math.max(0, prev - 1))}
+                      disabled={selectedRowIndex === 0}
+                      className="hover:text-cyan-400 disabled:opacity-30 transition-colors"
+                    >
+                      <ChevronLeft className="h-4 w-4" />
+                    </button>
+                    <span className="font-medium text-slate-200">
+                      Row {selectedRowIndex + 1} of {parsedData.rawRows.length}
+                    </span>
+                    <button
+                      onClick={() =>
+                        setSelectedRowIndex((prev) =>
+                          Math.min(parsedData.rawRows.length - 1, prev + 1)
+                        )
+                      }
+                      disabled={selectedRowIndex === parsedData.rawRows.length - 1}
+                      className="hover:text-cyan-400 disabled:opacity-30 transition-colors"
+                    >
+                      <ChevronRight className="h-4 w-4" />
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* Template Container Canvas */}
@@ -745,14 +790,21 @@ export const CertificateGeneratorPage: React.FC = () => {
               {templateInfo && (
                 <div className="w-full flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 px-1">
                   <span>
-                    Detected: <strong className="text-slate-200">{templateInfo.pageSizeLabel}</strong>{' '}
-                    ({Math.round(templateInfo.width)} × {Math.round(templateInfo.height)}
+                    Detected:{' '}
+                    <strong className="text-slate-200">
+                      {activePageInfo ? activePageInfo.pageSizeLabel : templateInfo.pageSizeLabel}
+                    </strong>{' '}
+                    ({Math.round(activePageInfo ? activePageInfo.width : templateInfo.width)} ×{' '}
+                    {Math.round(activePageInfo ? activePageInfo.height : templateInfo.height)}
                     {templateInfo.type === 'pdf' ? ' pt' : ' px'})
-                    {templateInfo.rotation > 0 ? ` • Normalized from ${templateInfo.rotation}° rotation` : ''}
+                    {(activePageInfo ? activePageInfo.rotation : templateInfo.rotation) > 0
+                      ? ` • Normalized from ${activePageInfo ? activePageInfo.rotation : templateInfo.rotation}° rotation`
+                      : ''}
+                    {totalPages > 1 ? ` • Page ${activePageNumber}/${totalPages}` : ''}
                   </span>
                   {templateType === 'pdf' && templateDataUrl && (
                     <a
-                      href={templateDataUrl}
+                      href={`${templateDataUrl}#page=${activePageNumber}`}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="text-cyan-400 hover:text-cyan-300 underline"
@@ -795,8 +847,9 @@ export const CertificateGeneratorPage: React.FC = () => {
                 ) : templateType === 'pdf' && templateDataUrl ? (
                   <>
                     <iframe
-                      title="PDF Certificate Template Preview"
-                      src={`${templateDataUrl}#page=1&toolbar=0&navpanes=0&scrollbar=0&view=Fit`}
+                      key={`${templateDataUrl}-p${activePageNumber}`}
+                      title={`PDF Certificate Template Preview - Page ${activePageNumber}`}
+                      src={`${templateDataUrl}#page=${activePageNumber}&toolbar=0&navpanes=0&scrollbar=0&view=Fit`}
                       className="w-full h-full border-0 pointer-events-none bg-white"
                     />
                     {/* Transparent click layer so clicks always move the selected text field */}
@@ -812,8 +865,16 @@ export const CertificateGeneratorPage: React.FC = () => {
                   </div>
                 )}
 
-                {/* Render Text Fields Overlay */}
-                {fieldConfigs.map((field) => {
+                {/* Render Text Fields Overlay (only fields targeting active page or All Pages) */}
+                {fieldConfigs
+                  .filter(
+                    (field) =>
+                      templateType !== 'pdf' ||
+                      totalPages <= 1 ||
+                      field.pageNumber === 0 ||
+                      (field.pageNumber ?? 1) === activePageNumber
+                  )
+                  .map((field) => {
                   const isSelected = field.id === selectedFieldId;
                   const textValue = field.isCustomText
                     ? field.customValue || ''
@@ -896,19 +957,38 @@ export const CertificateGeneratorPage: React.FC = () => {
 
               {/* Field Tabs Selector */}
               <div className="flex flex-wrap gap-1.5 mb-5">
-                {fieldConfigs.map((f) => (
-                  <button
-                    key={f.id}
-                    onClick={() => setSelectedFieldId(f.id)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-all ${
-                      selectedFieldId === f.id
-                        ? 'bg-cyan-500 text-slate-950 font-semibold shadow-md'
-                        : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
-                    }`}
-                  >
-                    {f.label}
-                  </button>
-                ))}
+                {fieldConfigs.map((f) => {
+                  const targetPage = f.pageNumber ?? 1;
+                  return (
+                    <button
+                      key={f.id}
+                      onClick={() => {
+                        setSelectedFieldId(f.id);
+                        if (templateType === 'pdf' && totalPages > 1 && targetPage > 0) {
+                          setActivePageNumber(Math.min(totalPages, targetPage));
+                        }
+                      }}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1.5 ${
+                        selectedFieldId === f.id
+                          ? 'bg-cyan-500 text-slate-950 font-semibold shadow-md'
+                          : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                      }`}
+                    >
+                      <span>{f.label}</span>
+                      {templateType === 'pdf' && totalPages > 1 && (
+                        <span
+                          className={`text-[10px] px-1 py-0.2 rounded ${
+                            selectedFieldId === f.id
+                              ? 'bg-slate-950/20 text-slate-950'
+                              : 'bg-slate-900 text-cyan-400'
+                          }`}
+                        >
+                          {targetPage === 0 ? 'All' : `P${targetPage}`}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
 
               {/* Active Field Property Settings */}
@@ -924,6 +1004,29 @@ export const CertificateGeneratorPage: React.FC = () => {
                       className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-slate-200 focus:border-cyan-500 focus:outline-none"
                     />
                   </div>
+
+                  {/* Target Page Selector (Multi-Page PDFs) */}
+                  {templateType === 'pdf' && totalPages > 1 && (
+                    <div>
+                      <label className="text-slate-400 block mb-1">Show on PDF Page:</label>
+                      <select
+                        value={selectedFieldConfig.pageNumber ?? 1}
+                        onChange={(e) => {
+                          const val = parseInt(e.target.value, 10);
+                          updateSelectedField('pageNumber', isNaN(val) ? 1 : val);
+                          if (val > 0) setActivePageNumber(val);
+                        }}
+                        className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-slate-200 focus:border-cyan-500 focus:outline-none"
+                      >
+                        <option value={0}>All Pages (1–{totalPages})</option>
+                        {Array.from({ length: totalPages }, (_, idx) => idx + 1).map((p) => (
+                          <option key={p} value={p}>
+                            Page {p}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
 
                   {/* Excel Column vs Custom Text */}
                   <div>

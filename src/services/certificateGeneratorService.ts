@@ -3,6 +3,15 @@ import fontkit from '@pdf-lib/fontkit';
 import JSZip from 'jszip';
 import { getFontById, CertificateFont } from '../utils/certificateFonts';
 
+export interface TemplatePageInfo {
+  pageNumber: number; // 1-indexed
+  width: number;
+  height: number;
+  rotation: number;
+  pageSizeLabel: string;
+  orientation: 'Landscape' | 'Portrait' | 'Square';
+}
+
 export interface TemplateInfo {
   type: 'pdf' | 'image';
   width: number;
@@ -11,6 +20,7 @@ export interface TemplateInfo {
   pageCount: number;
   pageSizeLabel: string;
   orientation: 'Landscape' | 'Portrait' | 'Square';
+  pages?: TemplatePageInfo[];
 }
 
 export interface TextFieldConfig {
@@ -19,6 +29,7 @@ export interface TextFieldConfig {
   columnKey: string; // Header name from Excel or '' for custom text
   isCustomText?: boolean;
   customValue?: string;
+  pageNumber?: number; // 1-indexed page number; 0 means All Pages; default 1
   xPercent: number; // 0 to 100
   yPercent: number; // 0 to 100
   fontSize: number;
@@ -260,7 +271,7 @@ export class CertificateGeneratorService {
   }
 
   /**
-   * Inspect a PDF template buffer to detect its visible dimensions, orientation, rotation, and page count
+   * Inspect a PDF template buffer to detect every page's visible dimensions, orientation, rotation, and page count
    */
   static async inspectPdfTemplate(templateBytes: ArrayBuffer): Promise<TemplateInfo> {
     const sourcePdf = await PDFDocument.load(templateBytes.slice(0), { ignoreEncryption: true });
@@ -268,116 +279,54 @@ export class CertificateGeneratorService {
     if (pageCount === 0) {
       throw new Error('The uploaded PDF file contains no pages.');
     }
-    const firstPage = sourcePdf.getPage(0);
-    const { visibleWidth, visibleHeight, rotation } = this.getVisiblePageGeometry(firstPage);
+
+    const pages: TemplatePageInfo[] = [];
+    for (let i = 0; i < pageCount; i++) {
+      const p = sourcePdf.getPage(i);
+      const { visibleWidth, visibleHeight, rotation } = this.getVisiblePageGeometry(p);
+      pages.push({
+        pageNumber: i + 1,
+        width: visibleWidth,
+        height: visibleHeight,
+        rotation,
+        orientation: this.getOrientation(visibleWidth, visibleHeight),
+        pageSizeLabel: this.detectPageSizeLabel(visibleWidth, visibleHeight),
+      });
+    }
+
+    const first = pages[0];
     return {
       type: 'pdf',
-      width: visibleWidth,
-      height: visibleHeight,
-      rotation,
+      width: first.width,
+      height: first.height,
+      rotation: first.rotation,
       pageCount,
-      orientation: this.getOrientation(visibleWidth, visibleHeight),
-      pageSizeLabel: this.detectPageSizeLabel(visibleWidth, visibleHeight),
+      orientation: first.orientation,
+      pageSizeLabel: first.pageSizeLabel,
+      pages,
     };
   }
 
   /**
-   * Generate a single PDF document overlaying text configurations onto template bytes
+   * Render a list of text fields onto a single pdf-lib page (uses high-DPI Canvas overlay when Devanagari/Marathi is present)
    */
-  static async generateSinglePDF(
-    templateBytes: ArrayBuffer,
-    templateType: 'image' | 'pdf',
-    mimeType: string,
-    fieldConfigs: TextFieldConfig[],
+  private static async renderFieldsOnPage(
+    pdfDoc: PDFDocument,
+    page: any,
+    width: number,
+    height: number,
+    fieldsForPage: TextFieldConfig[],
     rowData: Record<string, any>,
+    fontCache: Record<string, any>,
     fontBytesMap?: Map<string, ArrayBuffer>
-  ): Promise<Uint8Array> {
-    let pdfDoc: PDFDocument;
-    let page: any;
-    let width: number;
-    let height: number;
-
-    if (templateType === 'pdf') {
-      const sourcePdf = await PDFDocument.load(templateBytes.slice(0), { ignoreEncryption: true });
-      if (sourcePdf.getPageCount() === 0) {
-        throw new Error('The uploaded PDF template has no pages.');
-      }
-      pdfDoc = await PDFDocument.create();
-      const sourcePage = sourcePdf.getPage(0);
-      const { box, rotation, visibleWidth, visibleHeight } = this.getVisiblePageGeometry(sourcePage);
-
-      width = visibleWidth;
-      height = visibleHeight;
-      page = pdfDoc.addPage([width, height]);
-
-      // Embed the visible CropBox region and normalize rotation so (0,0)-(width,height) is always upright
-      const embeddedPage = await pdfDoc.embedPage(sourcePage, {
-        left: box.x,
-        bottom: box.y,
-        right: box.x + box.width,
-        top: box.y + box.height,
-      });
-
-      if (rotation === 90) {
-        page.drawPage(embeddedPage, {
-          x: 0,
-          y: box.width,
-          width: box.width,
-          height: box.height,
-          rotate: degrees(-90),
-        });
-      } else if (rotation === 180) {
-        page.drawPage(embeddedPage, {
-          x: box.width,
-          y: box.height,
-          width: box.width,
-          height: box.height,
-          rotate: degrees(180),
-        });
-      } else if (rotation === 270) {
-        page.drawPage(embeddedPage, {
-          x: box.height,
-          y: 0,
-          width: box.width,
-          height: box.height,
-          rotate: degrees(90),
-        });
-      } else {
-        page.drawPage(embeddedPage, {
-          x: 0,
-          y: 0,
-          width: box.width,
-          height: box.height,
-        });
-      }
-    } else {
-      pdfDoc = await PDFDocument.create();
-      const format = this.detectImageFormat(templateBytes, mimeType);
-      let image: any;
-      if (format === 'png') {
-        image = await pdfDoc.embedPng(templateBytes);
-      } else if (format === 'jpg') {
-        image = await pdfDoc.embedJpg(templateBytes);
-      } else {
-        const pngBytes = await this.convertImageBytesToPng(templateBytes, mimeType);
-        image = await pdfDoc.embedPng(pngBytes);
-      }
-      width = image.width;
-      height = image.height;
-      page = pdfDoc.addPage([width, height]);
-      page.drawImage(image, {
-        x: 0,
-        y: 0,
-        width,
-        height,
-      });
-    }
+  ): Promise<void> {
+    if (fieldsForPage.length === 0) return;
 
     const resolutionScale = width / 1000;
 
-    // Check if any text field contains Devanagari/Marathi characters or uses a Marathi font
-    const hasDevanagari = fieldConfigs.some((field) => {
-      let textValue = field.isCustomText
+    // Check if any text field on this page contains Devanagari/Marathi characters or uses a Marathi font
+    const hasDevanagari = fieldsForPage.some((field) => {
+      const textValue = field.isCustomText
         ? field.customValue || ''
         : String(rowData[field.columnKey] || '').trim();
       const fontConfig = getFontById(field.fontFamily || 'great_vibes');
@@ -395,8 +344,8 @@ export class CertificateGeneratorService {
       if (ctx) {
         ctx.scale(scale, scale);
 
-        for (const field of fieldConfigs) {
-          let textValue = field.isCustomText
+        for (const field of fieldsForPage) {
+          const textValue = field.isCustomText
             ? field.customValue || ''
             : String(rowData[field.columnKey] || '').trim();
 
@@ -414,8 +363,8 @@ export class CertificateGeneratorService {
           ctx.textAlign = field.alignment || 'center';
           ctx.textBaseline = 'middle';
 
-          let x = (field.xPercent / 100) * width;
-          let y = (field.yPercent / 100) * height;
+          const x = (field.xPercent / 100) * width;
+          const y = (field.yPercent / 100) * height;
 
           ctx.fillText(textValue, x, y);
         }
@@ -430,16 +379,13 @@ export class CertificateGeneratorService {
           height,
         });
 
-        return await pdfDoc.save();
+        return;
       }
     }
 
     // Standard pdf-lib embedding for non-Devanagari / English text
-    pdfDoc.registerFontkit(fontkit);
-    const fontCache: Record<string, any> = {};
-
-    for (const field of fieldConfigs) {
-      let textValue = field.isCustomText
+    for (const field of fieldsForPage) {
+      const textValue = field.isCustomText
         ? field.customValue || ''
         : String(rowData[field.columnKey] || '').trim();
 
@@ -490,6 +436,124 @@ export class CertificateGeneratorService {
         font,
         color,
       });
+    }
+  }
+
+  /**
+   * Generate a single PDF document (preserving all pages for multi-page PDF templates)
+   */
+  static async generateSinglePDF(
+    templateBytes: ArrayBuffer,
+    templateType: 'image' | 'pdf',
+    mimeType: string,
+    fieldConfigs: TextFieldConfig[],
+    rowData: Record<string, any>,
+    fontBytesMap?: Map<string, ArrayBuffer>
+  ): Promise<Uint8Array> {
+    const pdfDoc = await PDFDocument.create();
+    pdfDoc.registerFontkit(fontkit);
+    const fontCache: Record<string, any> = {};
+
+    if (templateType === 'pdf') {
+      const sourcePdf = await PDFDocument.load(templateBytes.slice(0), { ignoreEncryption: true });
+      const pageCount = sourcePdf.getPageCount();
+      if (pageCount === 0) {
+        throw new Error('The uploaded PDF template has no pages.');
+      }
+
+      for (let i = 0; i < pageCount; i++) {
+        const currentPageNumber = i + 1;
+        const sourcePage = sourcePdf.getPage(i);
+        const { box, rotation, visibleWidth, visibleHeight } = this.getVisiblePageGeometry(sourcePage);
+
+        const page = pdfDoc.addPage([visibleWidth, visibleHeight]);
+
+        // Embed the visible CropBox region and normalize rotation so (0,0)-(visibleWidth,visibleHeight) is always upright
+        const embeddedPage = await pdfDoc.embedPage(sourcePage, {
+          left: box.x,
+          bottom: box.y,
+          right: box.x + box.width,
+          top: box.y + box.height,
+        });
+
+        if (rotation === 90) {
+          page.drawPage(embeddedPage, {
+            x: 0,
+            y: box.width,
+            width: box.width,
+            height: box.height,
+            rotate: degrees(-90),
+          });
+        } else if (rotation === 180) {
+          page.drawPage(embeddedPage, {
+            x: box.width,
+            y: box.height,
+            width: box.width,
+            height: box.height,
+            rotate: degrees(180),
+          });
+        } else if (rotation === 270) {
+          page.drawPage(embeddedPage, {
+            x: box.height,
+            y: 0,
+            width: box.width,
+            height: box.height,
+            rotate: degrees(90),
+          });
+        } else {
+          page.drawPage(embeddedPage, {
+            x: 0,
+            y: 0,
+            width: box.width,
+            height: box.height,
+          });
+        }
+
+        const fieldsForPage = fieldConfigs.filter(
+          (f) => f.pageNumber === 0 || (f.pageNumber ?? 1) === currentPageNumber
+        );
+        await this.renderFieldsOnPage(
+          pdfDoc,
+          page,
+          visibleWidth,
+          visibleHeight,
+          fieldsForPage,
+          rowData,
+          fontCache,
+          fontBytesMap
+        );
+      }
+    } else {
+      const format = this.detectImageFormat(templateBytes, mimeType);
+      let image: any;
+      if (format === 'png') {
+        image = await pdfDoc.embedPng(templateBytes);
+      } else if (format === 'jpg') {
+        image = await pdfDoc.embedJpg(templateBytes);
+      } else {
+        const pngBytes = await this.convertImageBytesToPng(templateBytes, mimeType);
+        image = await pdfDoc.embedPng(pngBytes);
+      }
+      const width = image.width;
+      const height = image.height;
+      const page = pdfDoc.addPage([width, height]);
+      page.drawImage(image, {
+        x: 0,
+        y: 0,
+        width,
+        height,
+      });
+
+      await this.renderFieldsOnPage(
+        pdfDoc,
+        page,
+        width,
+        height,
+        fieldConfigs,
+        rowData,
+        fontCache,
+        fontBytesMap
+      );
     }
 
     return await pdfDoc.save();
