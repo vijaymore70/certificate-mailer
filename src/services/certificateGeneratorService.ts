@@ -29,7 +29,7 @@ export interface TextFieldConfig {
   columnKey: string; // Header name from Excel or '' for custom text
   isCustomText?: boolean;
   customValue?: string;
-  pageNumber?: number; // 1-indexed page number; 0 means All Pages; default 1
+  pageNumber?: number; // 0 (default) means All Pages (header/footer mode); 1..N targets a specific page
   xPercent: number; // 0 to 100
   yPercent: number; // 0 to 100
   fontSize: number;
@@ -510,7 +510,7 @@ export class CertificateGeneratorService {
         }
 
         const fieldsForPage = fieldConfigs.filter(
-          (f) => f.pageNumber === 0 || (f.pageNumber ?? 1) === currentPageNumber
+          (f) => (f.pageNumber ?? 0) === 0 || f.pageNumber === currentPageNumber
         );
         await this.renderFieldsOnPage(
           pdfDoc,

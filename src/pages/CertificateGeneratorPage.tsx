@@ -63,6 +63,7 @@ export const CertificateGeneratorPage: React.FC = () => {
       id: 'name',
       label: 'Participant Name',
       columnKey: '',
+      pageNumber: 0,
       xPercent: 50,
       yPercent: 50,
       fontSize: 52,
@@ -237,7 +238,7 @@ export const CertificateGeneratorPage: React.FC = () => {
       id: newId,
       label: `Field ${fieldConfigs.length + 1}`,
       columnKey: parsedData?.headers[0] || '',
-      pageNumber: activePageNumber,
+      pageNumber: 0,
       xPercent: 50,
       yPercent: 60,
       fontSize: 20,
@@ -865,14 +866,14 @@ export const CertificateGeneratorPage: React.FC = () => {
                   </div>
                 )}
 
-                {/* Render Text Fields Overlay (only fields targeting active page or All Pages) */}
+                {/* Render Text Fields Overlay (defaults to All Pages like header/footer) */}
                 {fieldConfigs
                   .filter(
                     (field) =>
                       templateType !== 'pdf' ||
                       totalPages <= 1 ||
-                      field.pageNumber === 0 ||
-                      (field.pageNumber ?? 1) === activePageNumber
+                      (field.pageNumber ?? 0) === 0 ||
+                      field.pageNumber === activePageNumber
                   )
                   .map((field) => {
                   const isSelected = field.id === selectedFieldId;
@@ -958,7 +959,7 @@ export const CertificateGeneratorPage: React.FC = () => {
               {/* Field Tabs Selector */}
               <div className="flex flex-wrap gap-1.5 mb-5">
                 {fieldConfigs.map((f) => {
-                  const targetPage = f.pageNumber ?? 1;
+                  const targetPage = f.pageNumber ?? 0;
                   return (
                     <button
                       key={f.id}
@@ -1010,21 +1011,24 @@ export const CertificateGeneratorPage: React.FC = () => {
                     <div>
                       <label className="text-slate-400 block mb-1">Show on PDF Page:</label>
                       <select
-                        value={selectedFieldConfig.pageNumber ?? 1}
+                        value={selectedFieldConfig.pageNumber ?? 0}
                         onChange={(e) => {
                           const val = parseInt(e.target.value, 10);
-                          updateSelectedField('pageNumber', isNaN(val) ? 1 : val);
+                          updateSelectedField('pageNumber', isNaN(val) ? 0 : val);
                           if (val > 0) setActivePageNumber(val);
                         }}
                         className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-slate-200 focus:border-cyan-500 focus:outline-none"
                       >
-                        <option value={0}>All Pages (1–{totalPages})</option>
+                        <option value={0}>All Pages (1–{totalPages}) — Auto Header/Footer</option>
                         {Array.from({ length: totalPages }, (_, idx) => idx + 1).map((p) => (
                           <option key={p} value={p}>
-                            Page {p}
+                            Page {p} Only
                           </option>
                         ))}
                       </select>
+                      <p className="text-[10px] text-slate-500 mt-1">
+                        Place once on Page 1 to automatically repeat at the same position on every page.
+                      </p>
                     </div>
                   )}
 
