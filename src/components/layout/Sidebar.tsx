@@ -23,8 +23,7 @@ export type TabType =
   | 'participants'
   | 'history'
   | 'settings'
-  | 'generator'
-  | 'docx-generator';
+  | 'generator';
 
 interface SidebarProps {
   activeTab: TabType;
@@ -37,7 +36,6 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, setActiveTab, isOpe
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'events', label: 'Events', icon: Calendar },
     { id: 'generator', label: 'Certificate Generator', icon: Wand2 },
-    { id: 'docx-generator', label: 'DOCX Footer Gen', icon: FileText },
     { id: 'preview', label: 'Matching Preview', icon: Eye },
     { id: 'template', label: 'Email Template', icon: Mail },
     { id: 'participants', label: 'Participants & Send', icon: Users },

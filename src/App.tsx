@@ -7,7 +7,6 @@ import { EventsPage } from './pages/EventsPage';
 import { ImportPage } from './pages/ImportPage';
 import { CertificatesPage } from './pages/CertificatesPage';
 import { CertificateGeneratorPage } from './pages/CertificateGeneratorPage';
-import { DocxFooterGeneratorPage } from './pages/DocxFooterGeneratorPage';
 import { PreviewPage } from './pages/PreviewPage';
 import { TemplatePage } from './pages/TemplatePage';
 import { ParticipantsPage } from './pages/ParticipantsPage';
@@ -29,8 +28,6 @@ export const AppContent: React.FC = () => {
         return <CertificatesPage setActiveTab={setActiveTab} />;
       case 'generator':
         return <CertificateGeneratorPage />;
-      case 'docx-generator':
-        return <DocxFooterGeneratorPage />;
       case 'preview':
         return <PreviewPage />;
       case 'template':
