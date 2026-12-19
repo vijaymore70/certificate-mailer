@@ -34,6 +34,7 @@ import {
 import { CertificateFile } from '../types/certificate';
 import { downloadExcelTemplate, downloadCsvTemplate } from '../utils/exportCsv';
 import { CERTIFICATE_FONTS, getFontById } from '../utils/certificateFonts';
+import { renderPdfPageToDataUrl } from '../utils/pdfPreviewRenderer';
 
 export const CertificateGeneratorPage: React.FC = () => {
   const { activeEvent, addCertificates, importParticipantsList } = useEventContext();
@@ -49,6 +50,9 @@ export const CertificateGeneratorPage: React.FC = () => {
   });
   const [templateInfo, setTemplateInfo] = useState<TemplateInfo | null>(null);
   const [activePageNumber, setActivePageNumber] = useState<number>(1);
+  const [pdfPreviewUrl, setPdfPreviewUrl] = useState<string>('');
+  const [isRenderingPdfPreview, setIsRenderingPdfPreview] = useState<boolean>(false);
+  const pdfPageCacheRef = useRef<Map<number, string>>(new Map());
   const [previewCanvasWidth, setPreviewCanvasWidth] = useState<number>(768);
 
   // Data File State
@@ -105,6 +109,47 @@ export const CertificateGeneratorPage: React.FC = () => {
     };
   }, [templateDataUrl]);
 
+  // Render the active PDF page to a pixel-exact PNG image (zero iframe margins/offsets!)
+  useEffect(() => {
+    if (templateType !== 'pdf' || !templateBytes) {
+      setPdfPreviewUrl('');
+      return;
+    }
+
+    const cached = pdfPageCacheRef.current.get(activePageNumber);
+    if (cached) {
+      setPdfPreviewUrl(cached);
+      return;
+    }
+
+    let cancelled = false;
+    setIsRenderingPdfPreview(true);
+    renderPdfPageToDataUrl(templateBytes, activePageNumber)
+      .then((rendered) => {
+        if (cancelled) return;
+        pdfPageCacheRef.current.set(activePageNumber, rendered.dataUrl);
+        setPdfPreviewUrl(rendered.dataUrl);
+        setTemplateDimensions((prev) =>
+          Math.abs(prev.width - rendered.width) < 0.5 &&
+          Math.abs(prev.height - rendered.height) < 0.5
+            ? prev
+            : { width: rendered.width, height: rendered.height }
+        );
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          console.warn('PDF.js preview render failed, falling back to iframe:', err);
+          setPdfPreviewUrl('');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setIsRenderingPdfPreview(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [templateType, templateBytes, activePageNumber]);
   // Dynamically track preview container width for 100% WYSIWYG font scaling
   useEffect(() => {
     if (!previewContainerRef.current) return;
@@ -131,6 +176,8 @@ export const CertificateGeneratorPage: React.FC = () => {
 
       if (isPdf) {
         const info = await CertificateGeneratorService.inspectPdfTemplate(arrayBuffer);
+        pdfPageCacheRef.current.clear();
+        setPdfPreviewUrl('');
         setTemplateBytes(arrayBuffer);
         setTemplateFile(file);
         setTemplateType('pdf');
@@ -890,16 +937,35 @@ export const CertificateGeneratorPage: React.FC = () => {
                     className="w-full h-full object-fill pointer-events-none select-none"
                   />
                 ) : templateType === 'pdf' && templateDataUrl ? (
-                  <>
-                    <iframe
-                      key={`${templateDataUrl}-p${activePageNumber}`}
-                      title={`PDF Certificate Template Preview - Page ${activePageNumber}`}
-                      src={`${templateDataUrl}#page=${activePageNumber}&toolbar=0&navpanes=0&scrollbar=0&view=Fit`}
-                      className="w-full h-full border-0 pointer-events-none bg-white"
-                    />
-                    {/* Transparent click layer so clicks always move the selected text field */}
-                    <div className="absolute inset-0 bg-transparent" />
-                  </>
+                  pdfPreviewUrl ? (
+                    <>
+                      <img
+                        src={pdfPreviewUrl}
+                        alt={`PDF Certificate Template Preview - Page ${activePageNumber}`}
+                        className="w-full h-full object-fill pointer-events-none select-none bg-white"
+                      />
+                      {isRenderingPdfPreview && (
+                        <div className="absolute inset-0 bg-slate-950/30 flex items-center justify-center pointer-events-none">
+                          <Loader2 className="h-6 w-6 animate-spin text-cyan-400" />
+                        </div>
+                      )}
+                    </>
+                  ) : isRenderingPdfPreview ? (
+                    <div className="w-full h-full flex flex-col items-center justify-center bg-slate-950 text-slate-300 gap-2">
+                      <Loader2 className="h-8 w-8 animate-spin text-cyan-400" />
+                      <span className="text-xs">Rendering PDF Page {activePageNumber}...</span>
+                    </div>
+                  ) : (
+                    <>
+                      <iframe
+                        key={`${templateDataUrl}-p${activePageNumber}`}
+                        title={`PDF Certificate Template Preview - Page ${activePageNumber}`}
+                        src={`${templateDataUrl}#page=${activePageNumber}&toolbar=0&navpanes=0&scrollbar=0&view=Fit`}
+                        className="w-full h-full border-0 pointer-events-none bg-white"
+                      />
+                      <div className="absolute inset-0 bg-transparent" />
+                    </>
+                  )
                 ) : (
                   <div className="w-full h-full flex flex-col items-center justify-center bg-slate-950 text-slate-400 p-6 text-center">
                     <FileText className="h-16 w-16 text-cyan-500/40 mb-3" />
