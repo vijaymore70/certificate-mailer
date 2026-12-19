@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   FileText,
   FileSpreadsheet,
@@ -22,11 +22,14 @@ import {
   Layers,
   Info,
   XCircle,
+  Maximize2,
+  X,
 } from 'lucide-react';
 import { ParserService, ParseResult } from '../services/parserService';
 import {
   DocxFooterService,
   DocxTemplateInfo,
+  DocxSectionPreview,
   FooterConfig,
   StudentFieldMapping,
   DocxBatchResult,
@@ -78,8 +81,20 @@ export const DocxFooterGeneratorPage: React.FC = () => {
   });
   const [batchResult, setBatchResult] = useState<DocxBatchResult | null>(null);
   const [logFilter, setLogFilter] = useState<'ALL' | 'SUCCESS' | 'FAILED'>('ALL');
+  const [showFullPreviewModal, setShowFullPreviewModal] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string>('');
   const [statusMsg, setStatusMsg] = useState<string>('');
+
+  // Revoke extracted DOCX media object URLs on template change/unmount
+  useEffect(() => {
+    return () => {
+      if (templateInfo?.mediaUrls?.length) {
+        for (const url of templateInfo.mediaUrls) {
+          URL.revokeObjectURL(url);
+        }
+      }
+    };
+  }, [templateInfo]);
 
   // Upload Master DOCX
   const handleDocxUpload = async (file: File) => {
@@ -255,7 +270,186 @@ export const DocxFooterGeneratorPage: React.FC = () => {
     : [];
 
   const activeSection = templateInfo?.sections[previewSectionIdx] || null;
-  const activeSnippet = templateInfo?.sectionPreviewSnippets[previewSectionIdx] || '';
+  const activePreviewSection: DocxSectionPreview | null =
+    templateInfo?.previewSections?.[previewSectionIdx] || null;
+
+  // Helper to render a full rich DOCX section (headings, styles, images, tables, page breaks, header, live footer)
+  const renderSectionSheet = (secPreview: DocxSectionPreview | null, sectionIndex: number, isFullModal = false) => {
+    const secMeta = templateInfo?.sections[sectionIndex] || null;
+    const widthPt = secPreview?.widthPt || secMeta?.pageWidthPt || 595;
+    const heightPt = secPreview?.heightPt || secMeta?.pageHeightPt || 842;
+    const orientation = secPreview?.orientation || secMeta?.orientation || 'Portrait';
+    const isLandscape = orientation === 'Landscape';
+    const existingFooterText = secPreview?.existingFooterText || '';
+    const applyPersonalizedFooter = footerConfig.scope !== 'section_1_only' || sectionIndex === 0;
+
+    return (
+      <div
+        key={`sec-sheet-${sectionIndex}`}
+        className={`w-full ${isFullModal ? (isLandscape ? 'max-w-5xl' : 'max-w-3xl') : isLandscape ? 'max-w-2xl' : 'max-w-xl'} mx-auto min-h-[420px] bg-white rounded-md shadow-2xl flex flex-col justify-between p-6 sm:p-8 text-slate-800 border border-slate-300`}
+      >
+        <div>
+          {/* Real DOCX Header / Section Metadata Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400 border-b border-slate-200 pb-2 mb-4">
+            <span className="truncate font-medium">
+              {secPreview?.headerText ? secPreview.headerText : docxFile ? docxFile.name : 'Master_Project_Document.docx'}
+            </span>
+            <span className="shrink-0">
+              Section {sectionIndex + 1} • {orientation} ({widthPt}×{heightPt} pt)
+            </span>
+          </div>
+
+          {/* Full Original Body Content */}
+          {secPreview && secPreview.blocks.length > 0 ? (
+            <div className="space-y-1.5 text-slate-800">
+              {secPreview.blocks.map((block, bIdx) => {
+                if (block.kind === 'pagebreak') {
+                  return (
+                    <div
+                      key={`pb-${bIdx}`}
+                      className="my-5 flex items-center gap-2 text-[10px] text-slate-400 uppercase tracking-wider select-none"
+                    >
+                      <div className="flex-1 border-t border-dashed border-slate-300" />
+                      <span>Page Break</span>
+                      <div className="flex-1 border-t border-dashed border-slate-300" />
+                    </div>
+                  );
+                }
+
+                if (block.kind === 'table') {
+                  return (
+                    <div key={`tbl-${bIdx}`} className="my-3 overflow-x-auto">
+                      <table className="w-full border-collapse border border-slate-300 text-[11px]">
+                        <tbody>
+                          {block.rows.map((row, rIdx) => (
+                            <tr key={`tr-${rIdx}`} className={rIdx === 0 ? 'bg-slate-100 font-semibold' : ''}>
+                              {row.map((cell, cIdx) => (
+                                <td
+                                  key={`td-${cIdx}`}
+                                  className="border border-slate-300 px-2 py-1.5 align-top text-slate-700"
+                                >
+                                  {cell.imageUrls && cell.imageUrls.length > 0 && (
+                                    <div className="flex flex-wrap gap-1 mb-1">
+                                      {cell.imageUrls.map((url, imIdx) => (
+                                        <img
+                                          key={imIdx}
+                                          src={url}
+                                          alt="Document asset"
+                                          className="max-h-20 max-w-[140px] object-contain rounded"
+                                        />
+                                      ))}
+                                    </div>
+                                  )}
+                                  {cell.text}
+                                </td>
+                              ))}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  );
+                }
+
+                // Paragraph block with inline runs, images, styles, alignment
+                const hasContent = block.runs.some((r) => r.text.trim().length > 0 || !!r.imageUrl);
+                if (!hasContent) {
+                  return <div key={`p-${bIdx}`} className="h-2" />;
+                }
+
+                return (
+                  <p
+                    key={`p-${bIdx}`}
+                    style={{
+                      textAlign: block.align,
+                      marginBottom: `${block.spacingAfterPx ?? 6}px`,
+                    }}
+                    className={`leading-relaxed break-words ${
+                      block.isHeading
+                        ? block.headingLevel === 1
+                          ? 'text-lg font-bold text-slate-900 mt-2'
+                          : 'text-sm font-bold text-slate-900 mt-1.5'
+                        : 'text-[12px]'
+                    }`}
+                  >
+                    {block.runs.map((run, rIdx) => {
+                      if (run.imageUrl) {
+                        return (
+                          <img
+                            key={`im-${rIdx}`}
+                            src={run.imageUrl}
+                            alt="Embedded DOCX graphic"
+                            style={{ maxWidth: run.imageWidthPx ? `${run.imageWidthPx}px` : '100%' }}
+                            className="inline-block max-h-[360px] w-auto object-contain my-1 rounded"
+                          />
+                        );
+                      }
+                      return (
+                        <span
+                          key={`rn-${rIdx}`}
+                          style={{
+                            fontWeight: run.bold ? 'bold' : undefined,
+                            fontStyle: run.italic ? 'italic' : undefined,
+                            textDecoration: run.underline ? 'underline' : undefined,
+                            color: run.color || undefined,
+                            fontSize: run.sizePt ? `${Math.max(9, Math.min(28, run.sizePt))}px` : undefined,
+                            fontFamily: run.fontFamily || undefined,
+                            whiteSpace: 'pre-wrap',
+                          }}
+                        >
+                          {run.text}
+                        </span>
+                      );
+                    })}
+                  </p>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="space-y-2.5 opacity-50 mt-6">
+              <div className="h-3 bg-slate-200 rounded w-3/4" />
+              <div className="h-2.5 bg-slate-200 rounded w-full" />
+              <div className="h-2.5 bg-slate-200 rounded w-11/12" />
+              <div className="h-2.5 bg-slate-200 rounded w-4/5" />
+              <div className="h-16 bg-slate-100 border border-dashed border-slate-300 rounded mt-4 flex items-center justify-center text-[11px] text-slate-400">
+                Upload a master .docx to preview its full original content here
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Footer Live Preview (Respects Replace / Append / Prepend & Scope) */}
+        <div className={`mt-8 pt-2 ${footerConfig.topBorder ? 'border-t border-slate-300' : ''}`}>
+          {!applyPersonalizedFooter ? (
+            <div className="text-[11px] text-slate-400 italic text-center">
+              {existingFooterText || '(Unchanged — Section 1 Only mode selected)'}
+            </div>
+          ) : (
+            <div className="space-y-1">
+              {footerConfig.mode === 'append' && existingFooterText && (
+                <div className="text-[10px] text-slate-500 text-center">{existingFooterText}</div>
+              )}
+              <div
+                style={{
+                  textAlign: footerConfig.alignment,
+                  fontFamily: previewFont.cssFamily,
+                  fontSize: `${Math.max(10, footerConfig.fontSize)}px`,
+                  color: footerConfig.fontColor,
+                  fontWeight: footerConfig.bold ? 'bold' : 'normal',
+                  fontStyle: footerConfig.italic ? 'italic' : 'normal',
+                }}
+              >
+                {previewFooterText || 'Footer text preview...'}
+              </div>
+              {footerConfig.mode === 'prepend' && existingFooterText && (
+                <div className="text-[10px] text-slate-500 text-center">{existingFooterText}</div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
 
   return (
     <div className="space-y-6 pb-12">
@@ -923,63 +1117,23 @@ export const DocxFooterGeneratorPage: React.FC = () => {
                   </button>
                 </div>
               )}
+
+              {docxFile && (
+                <button
+                  type="button"
+                  onClick={() => setShowFullPreviewModal(true)}
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-300 border border-cyan-500/20 text-xs font-medium transition-colors"
+                >
+                  <Maximize2 className="h-3.5 w-3.5" />
+                  <span>Full Preview</span>
+                </button>
+              )}
             </div>
           </div>
 
-          {/* Paper Sheet Preview */}
-          <div className="flex-1 flex items-center justify-center bg-slate-950 border border-slate-800/80 rounded-xl p-4">
-            <div className="w-full max-w-xl min-h-[360px] bg-white rounded-md shadow-2xl flex flex-col justify-between p-6 text-slate-700 border border-slate-300">
-              {/* Top Section Header */}
-              <div>
-                <div className="flex items-center justify-between text-[10px] text-slate-400 border-b border-slate-200 pb-2 mb-4">
-                  <span className="truncate font-medium">
-                    {docxFile ? docxFile.name : 'Master_Project_Document.docx'}
-                  </span>
-                  <span>
-                    Section {previewSectionIdx + 1}
-                    {activeSection ? ` • ${activeSection.orientation} (${activeSection.pageWidthPt}×${activeSection.pageHeightPt} pt)` : ''}
-                  </span>
-                </div>
-
-                {/* Body Content Preview */}
-                {activeSnippet ? (
-                  <p className="text-xs leading-relaxed text-slate-600 whitespace-pre-wrap line-clamp-[10]">
-                    {activeSnippet}
-                  </p>
-                ) : (
-                  <div className="space-y-2.5 opacity-50 mt-6">
-                    <div className="h-3 bg-slate-200 rounded w-3/4" />
-                    <div className="h-2.5 bg-slate-200 rounded w-full" />
-                    <div className="h-2.5 bg-slate-200 rounded w-11/12" />
-                    <div className="h-2.5 bg-slate-200 rounded w-4/5" />
-                    <div className="h-16 bg-slate-100 border border-dashed border-slate-300 rounded mt-4 flex items-center justify-center text-[11px] text-slate-400">
-                      Original tables, images, headers &amp; formatting preserved in DOCX
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* Footer Live Preview */}
-              <div
-                className={`mt-6 pt-2 ${footerConfig.topBorder ? 'border-t border-slate-300' : ''}`}
-                style={{
-                  textAlign: footerConfig.alignment,
-                  fontFamily: previewFont.cssFamily,
-                  fontSize: `${Math.max(10, footerConfig.fontSize)}px`,
-                  color: footerConfig.fontColor,
-                  fontWeight: footerConfig.bold ? 'bold' : 'normal',
-                  fontStyle: footerConfig.italic ? 'italic' : 'normal',
-                }}
-              >
-                {footerConfig.scope === 'section_1_only' && previewSectionIdx > 0 ? (
-                  <span className="text-[11px] text-slate-400 italic">
-                    (Unchanged — Section 1 Only mode selected)
-                  </span>
-                ) : (
-                  previewFooterText || 'Footer text preview...'
-                )}
-              </div>
-            </div>
+          {/* Full Scrollable Original Paper Sheet Preview */}
+          <div className="flex-1 bg-slate-950 border border-slate-800/80 rounded-xl p-4 overflow-y-auto max-h-[600px]">
+            {renderSectionSheet(activePreviewSection, previewSectionIdx, false)}
           </div>
 
           {/* Existing Section Footer Details */}
@@ -1073,6 +1227,72 @@ export const DocxFooterGeneratorPage: React.FC = () => {
                 ))}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+      {/* Full Screen Original Document Preview Modal (All Sections) */}
+      {showFullPreviewModal && templateInfo && (
+        <div
+          className="fixed inset-0 z-[100] bg-slate-950/90 backdrop-blur-sm flex flex-col p-3 sm:p-6"
+          onClick={() => setShowFullPreviewModal(false)}
+        >
+          <div
+            className="flex flex-wrap items-center justify-between gap-3 bg-slate-900 border border-slate-700 rounded-t-2xl px-4 sm:px-6 py-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div>
+              <h3 className="font-bold text-slate-100 text-sm sm:text-base flex items-center gap-2">
+                <FileText className="h-4 w-4 text-cyan-400" />
+                Full Original Document Preview — {docxFile?.name}
+              </h3>
+              <p className="text-[11px] text-slate-400">
+                Showing all {templateInfo.sectionCount} section{templateInfo.sectionCount > 1 ? 's' : ''} with live personalized footer
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2">
+              {parsedData && parsedData.rawRows.length > 0 && (
+                <div className="flex items-center gap-1.5 bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-1 text-xs text-slate-300">
+                  <button
+                    onClick={() => setSelectedRowIndex((p) => Math.max(0, p - 1))}
+                    disabled={selectedRowIndex === 0}
+                    className="hover:text-cyan-400 disabled:opacity-30"
+                  >
+                    <ChevronLeft className="h-4 w-4" />
+                  </button>
+                  <span className="font-medium text-slate-200">
+                    Student {selectedRowIndex + 1}/{parsedData.rawRows.length}
+                  </span>
+                  <button
+                    onClick={() =>
+                      setSelectedRowIndex((p) => Math.min(parsedData.rawRows.length - 1, p + 1))
+                    }
+                    disabled={selectedRowIndex === parsedData.rawRows.length - 1}
+                    className="hover:text-cyan-400 disabled:opacity-30"
+                  >
+                    <ChevronRight className="h-4 w-4" />
+                  </button>
+                </div>
+              )}
+
+              <button
+                onClick={() => setShowFullPreviewModal(false)}
+                className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 transition-colors"
+                title="Close Full Preview"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          <div
+            className="flex-1 bg-slate-950/95 border-x border-b border-slate-700 rounded-b-2xl p-4 sm:p-8 overflow-y-auto space-y-6"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {(templateInfo.previewSections && templateInfo.previewSections.length > 0
+              ? templateInfo.previewSections
+              : [null]
+            ).map((secPreview, idx) => renderSectionSheet(secPreview, idx, true))}
           </div>
         </div>
       )}

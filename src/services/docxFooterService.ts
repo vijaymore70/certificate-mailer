@@ -31,6 +31,45 @@ export interface DocxSectionInfo {
   footers: DocxFooterRefInfo[];
 }
 
+export interface DocxPreviewRun {
+  text: string;
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  color?: string;
+  sizePt?: number;
+  fontFamily?: string;
+  imageUrl?: string;
+  imageWidthPx?: number;
+}
+
+export type DocxPreviewBlock =
+  | {
+      kind: 'paragraph';
+      runs: DocxPreviewRun[];
+      align: 'left' | 'center' | 'right' | 'justify';
+      isHeading?: boolean;
+      headingLevel?: number;
+      spacingAfterPx?: number;
+    }
+  | {
+      kind: 'table';
+      rows: Array<Array<{ text: string; isHeader?: boolean; imageUrls?: string[] }>>;
+    }
+  | {
+      kind: 'pagebreak';
+    };
+
+export interface DocxSectionPreview {
+  sectionNumber: number;
+  widthPt: number;
+  heightPt: number;
+  orientation: 'Portrait' | 'Landscape' | 'Square';
+  headerText: string;
+  existingFooterText: string;
+  blocks: DocxPreviewBlock[];
+}
+
 export interface DocxTemplateInfo {
   fileName: string;
   fileSize: number;
@@ -41,6 +80,8 @@ export interface DocxTemplateInfo {
   tableCount: number;
   sections: DocxSectionInfo[];
   sectionPreviewSnippets: string[]; // Short preview text per section
+  previewSections: DocxSectionPreview[];
+  mediaUrls: string[]; // Object URLs for cleanup
 }
 
 export interface FooterConfig {
@@ -356,11 +397,218 @@ export class DocxFooterService {
       });
     }
 
-    // Build short text snippet per section for the live preview / PDF summary
+    // Build short text snippet per section AND full rich preview blocks (headings, styles, tables, images, page breaks)
+    const mediaUrlByPath = new Map<string, string>();
+    const mediaUrls: string[] = [];
+    const mediaMime = (path: string) => {
+      const ext = path.split('.').pop()?.toLowerCase() || '';
+      if (ext === 'png') return 'image/png';
+      if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+      if (ext === 'gif') return 'image/gif';
+      if (ext === 'webp') return 'image/webp';
+      if (ext === 'bmp') return 'image/bmp';
+      if (ext === 'svg') return 'image/svg+xml';
+      return 'image/png';
+    };
+
+    const mediaEntries: Array<{ path: string; entry: JSZip.JSZipObject }> = [];
+    zip.forEach((relPath, entry) => {
+      if (!entry.dir && relPath.startsWith('word/media/')) {
+        mediaEntries.push({ path: relPath, entry });
+      }
+    });
+    for (const { path, entry } of mediaEntries) {
+      try {
+        const blobData = await entry.async('arraybuffer');
+        const blob = new Blob([blobData], { type: mediaMime(path) });
+        const url = URL.createObjectURL(blob);
+        mediaUrlByPath.set(path, url);
+        mediaUrls.push(url);
+      } catch {
+        // skip unreadable media
+      }
+    }
+
+    const extractParagraphBlock = (pEl: Element): { block: DocxPreviewBlock; hasPageBreakAfter: boolean } => {
+      const pPr = pEl.getElementsByTagNameNS(W_NS, 'pPr')[0];
+      let align: 'left' | 'center' | 'right' | 'justify' = 'left';
+      let isHeading = false;
+      let headingLevel = 0;
+      let spacingAfterPx = 6;
+
+      if (pPr) {
+        const jc = pPr.getElementsByTagNameNS(W_NS, 'jc')[0];
+        const jcVal = (jc?.getAttributeNS(W_NS, 'val') || jc?.getAttribute('w:val') || '').toLowerCase();
+        if (jcVal === 'center' || jcVal === 'right' || jcVal === 'justify' || jcVal === 'both') {
+          align = jcVal === 'both' ? 'justify' : jcVal;
+        }
+        const pStyle = pPr.getElementsByTagNameNS(W_NS, 'pStyle')[0];
+        const styleVal = (pStyle?.getAttributeNS(W_NS, 'val') || pStyle?.getAttribute('w:val') || '').toLowerCase();
+        const hm = styleVal.match(/heading\s*(\d)|title/);
+        if (hm) {
+          isHeading = true;
+          headingLevel = hm[1] ? parseInt(hm[1], 10) : 1;
+        }
+        const sp = pPr.getElementsByTagNameNS(W_NS, 'spacing')[0];
+        const afterVal = sp?.getAttributeNS(W_NS, 'after') || sp?.getAttribute('w:after');
+        if (afterVal) {
+          spacingAfterPx = Math.min(28, Math.max(2, Math.round(parseInt(afterVal, 10) / 15)));
+        }
+      }
+
+      const runs: DocxPreviewRun[] = [];
+      let hasPageBreakAfter = false;
+
+      const rNodes = pEl.childNodes;
+      for (let i = 0; i < rNodes.length; i++) {
+        const node = rNodes[i] as Element;
+        if (!node || node.nodeType !== 1) continue;
+        if (node.localName !== 'r' && node.localName !== 'hyperlink') continue;
+
+        const targetRuns: Element[] =
+          node.localName === 'hyperlink'
+            ? Array.from(node.getElementsByTagNameNS(W_NS, 'r'))
+            : [node];
+
+        for (const rEl of targetRuns) {
+          const rPr = rEl.getElementsByTagNameNS(W_NS, 'rPr')[0];
+          const bold = !!(rPr && (rPr.getElementsByTagNameNS(W_NS, 'b').length > 0 || isHeading));
+          const italic = !!(rPr && rPr.getElementsByTagNameNS(W_NS, 'i').length > 0);
+          const underline = !!(rPr && rPr.getElementsByTagNameNS(W_NS, 'u').length > 0);
+
+          let color: string | undefined;
+          const colorEl = rPr?.getElementsByTagNameNS(W_NS, 'color')[0];
+          const cVal = colorEl?.getAttributeNS(W_NS, 'val') || colorEl?.getAttribute('w:val');
+          if (cVal && /^[0-9a-fA-F]{6}$/.test(cVal)) {
+            color = `#${cVal}`;
+          }
+
+          let sizePt: number | undefined;
+          const szEl = rPr?.getElementsByTagNameNS(W_NS, 'sz')[0];
+          const szVal = szEl?.getAttributeNS(W_NS, 'val') || szEl?.getAttribute('w:val');
+          if (szVal) {
+            sizePt = Math.max(7, Math.min(36, Math.round(parseInt(szVal, 10) / 2)));
+          }
+
+          let fontFamily: string | undefined;
+          const rfEl = rPr?.getElementsByTagNameNS(W_NS, 'rFonts')[0];
+          const rfVal =
+            rfEl?.getAttributeNS(W_NS, 'cs') ||
+            rfEl?.getAttributeNS(W_NS, 'ascii') ||
+            rfEl?.getAttribute('w:ascii');
+          if (rfVal) fontFamily = rfVal;
+
+          // Walk children of w:r in order for text, tabs, breaks, and drawings/images
+          for (let k = 0; k < rEl.childNodes.length; k++) {
+            const c = rEl.childNodes[k] as Element;
+            if (!c || c.nodeType !== 1) continue;
+            if (c.localName === 't') {
+              runs.push({
+                text: c.textContent || '',
+                bold,
+                italic,
+                underline,
+                color,
+                sizePt,
+                fontFamily,
+              });
+            } else if (c.localName === 'tab') {
+              runs.push({ text: '\u00A0\u00A0\u00A0\u00A0' });
+            } else if (c.localName === 'br') {
+              const brType = (c.getAttributeNS(W_NS, 'type') || c.getAttribute('w:type') || '').toLowerCase();
+              if (brType === 'page') {
+                hasPageBreakAfter = true;
+              } else {
+                runs.push({ text: '\n' });
+              }
+            } else if (c.localName === 'drawing' || c.localName === 'pict') {
+              // DrawingML: a:blip r:embed="rIdX"
+              const blips = c.getElementsByTagName('*');
+              let imgRid = '';
+              let imgWidthPx: number | undefined;
+              for (let b = 0; b < blips.length; b++) {
+                const el = blips[b];
+                if (el.localName === 'extent') {
+                  const cx = parseInt(el.getAttribute('cx') || '0', 10);
+                  if (cx > 0) imgWidthPx = Math.min(540, Math.max(24, Math.round(cx / 9525)));
+                }
+                if (el.localName === 'blip') {
+                  imgRid = el.getAttributeNS(R_NS, 'embed') || el.getAttribute('r:embed') || '';
+                } else if (el.localName === 'imagedata' && !imgRid) {
+                  imgRid = el.getAttributeNS(R_NS, 'id') || el.getAttribute('r:id') || '';
+                }
+              }
+              if (imgRid) {
+                const target = relsMap.get(imgRid);
+                const url = target ? mediaUrlByPath.get(target) : undefined;
+                if (url) {
+                  runs.push({ text: '', imageUrl: url, imageWidthPx: imgWidthPx });
+                }
+              }
+            }
+          }
+        }
+      }
+
+      return {
+        block: {
+          kind: 'paragraph',
+          runs,
+          align,
+          isHeading,
+          headingLevel,
+          spacingAfterPx,
+        },
+        hasPageBreakAfter,
+      };
+    };
+
     const body = docXml.getElementsByTagNameNS(W_NS, 'body')[0];
     const sectionPreviewSnippets: string[] = [];
+    const previewSections: DocxSectionPreview[] = [];
+
     if (body) {
       let currentLines: string[] = [];
+      let currentBlocks: DocxPreviewBlock[] = [];
+      let secIdx = 0;
+
+      const flushSection = () => {
+        const secMeta = sections[secIdx];
+        // Try reading first header text referenced by this section
+        let headerText = '';
+        if (sectPrs[secIdx]) {
+          const hRefs = sectPrs[secIdx].getElementsByTagNameNS(W_NS, 'headerReference');
+          for (let h = 0; h < hRefs.length; h++) {
+            const rId = hRefs[h].getAttributeNS(R_NS, 'id') || hRefs[h].getAttribute('r:id') || '';
+            const target = relsMap.get(rId);
+            if (target && zip.file(target)) {
+              try {
+                // Header XMLs already loaded synchronously if needed? Skip async here and fill below
+                headerText = target;
+              } catch {
+                headerText = '';
+              }
+              break;
+            }
+          }
+        }
+
+        sectionPreviewSnippets.push(currentLines.join('\n').slice(0, 1200));
+        previewSections.push({
+          sectionNumber: secIdx + 1,
+          widthPt: secMeta?.pageWidthPt || 595,
+          heightPt: secMeta?.pageHeightPt || 842,
+          orientation: secMeta?.orientation || 'Portrait',
+          headerText, // path temporarily, resolved to plain text right after loop
+          existingFooterText: secMeta?.footers.map((f) => f.existingText).filter(Boolean).join(' | ') || '',
+          blocks: currentBlocks,
+        });
+
+        currentLines = [];
+        currentBlocks = [];
+        secIdx += 1;
+      };
+
       const children = body.childNodes;
       for (let i = 0; i < children.length; i++) {
         const child = children[i] as Element;
@@ -369,17 +617,66 @@ export class DocxFooterService {
         if (localName === 'p') {
           const t = this.extractPlainText(child);
           if (t) currentLines.push(t);
+          const { block, hasPageBreakAfter } = extractParagraphBlock(child);
+          currentBlocks.push(block);
+          if (hasPageBreakAfter) {
+            currentBlocks.push({ kind: 'pagebreak' });
+          }
           if (child.getElementsByTagNameNS(W_NS, 'sectPr').length > 0) {
-            sectionPreviewSnippets.push(currentLines.join('\n').slice(0, 1200));
-            currentLines = [];
+            flushSection();
           }
         } else if (localName === 'tbl') {
           const t = this.extractPlainText(child);
           if (t) currentLines.push(`[Table] ${t.slice(0, 200)}`);
+
+          const rows: Array<Array<{ text: string; isHeader?: boolean; imageUrls?: string[] }>> = [];
+          const trNodes = child.childNodes;
+          for (let r = 0; r < trNodes.length; r++) {
+            const tr = trNodes[r] as Element;
+            if (!tr || tr.nodeType !== 1 || tr.localName !== 'tr') continue;
+            const cells: Array<{ text: string; isHeader?: boolean; imageUrls?: string[] }> = [];
+            const tcNodes = tr.childNodes;
+            for (let c = 0; c < tcNodes.length; c++) {
+              const tc = tcNodes[c] as Element;
+              if (!tc || tc.nodeType !== 1 || tc.localName !== 'tc') continue;
+              const cellText = this.extractPlainText(tc);
+              const cellImages: string[] = [];
+              const allDesc = tc.getElementsByTagName('*');
+              for (let d = 0; d < allDesc.length; d++) {
+                const desc = allDesc[d];
+                if (desc.localName === 'blip') {
+                  const rid = desc.getAttributeNS(R_NS, 'embed') || desc.getAttribute('r:embed') || '';
+                  const target = relsMap.get(rid);
+                  const url = target ? mediaUrlByPath.get(target) : undefined;
+                  if (url) cellImages.push(url);
+                }
+              }
+              cells.push({ text: cellText, isHeader: rows.length === 0, imageUrls: cellImages });
+            }
+            if (cells.length > 0) rows.push(cells);
+          }
+          if (rows.length > 0) {
+            currentBlocks.push({ kind: 'table', rows });
+          }
         }
       }
-      if (currentLines.length > 0 || sectionPreviewSnippets.length === 0) {
-        sectionPreviewSnippets.push(currentLines.join('\n').slice(0, 1200));
+
+      if (currentBlocks.length > 0 || previewSections.length === 0) {
+        flushSection();
+      }
+    }
+
+    // Resolve header paths to plain text
+    for (const ps of previewSections) {
+      if (ps.headerText && zip.file(ps.headerText)) {
+        try {
+          const hXml = this.parseXml(await zip.file(ps.headerText)!.async('string'));
+          ps.headerText = this.extractPlainText(hXml);
+        } catch {
+          ps.headerText = '';
+        }
+      } else {
+        ps.headerText = '';
       }
     }
 
@@ -393,6 +690,8 @@ export class DocxFooterService {
       tableCount,
       sections,
       sectionPreviewSnippets,
+      previewSections,
+      mediaUrls,
     };
   }
 
