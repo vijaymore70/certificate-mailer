@@ -25,6 +25,7 @@ import {
   CertificateGeneratorService,
   TextFieldConfig,
   GeneratedCertificate,
+  TemplateInfo,
 } from '../services/certificateGeneratorService';
 import { CertificateFile } from '../types/certificate';
 import { downloadExcelTemplate, downloadCsvTemplate } from '../utils/exportCsv';
@@ -42,6 +43,7 @@ export const CertificateGeneratorPage: React.FC = () => {
     width: 1920,
     height: 1080,
   });
+  const [templateInfo, setTemplateInfo] = useState<TemplateInfo | null>(null);
   const [previewCanvasWidth, setPreviewCanvasWidth] = useState<number>(768);
 
   // Data File State
@@ -87,6 +89,15 @@ export const CertificateGeneratorPage: React.FC = () => {
   const templateImageRef = useRef<HTMLImageElement>(null);
   const previewContainerRef = useRef<HTMLDivElement>(null);
 
+  // Revoke object URLs on change/unmount to prevent memory leaks
+  useEffect(() => {
+    return () => {
+      if (templateDataUrl && templateDataUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(templateDataUrl);
+      }
+    };
+  }, [templateDataUrl]);
+
   // Dynamically track preview container width for 100% WYSIWYG font scaling
   useEffect(() => {
     if (!previewContainerRef.current) return;
@@ -99,24 +110,56 @@ export const CertificateGeneratorPage: React.FC = () => {
     const observer = new ResizeObserver(updateWidth);
     observer.observe(previewContainerRef.current);
     return () => observer.disconnect();
-  }, [templateDataUrl]);
+  }, [templateDataUrl, templateDimensions]);
 
   // Handle Template File Upload
   const handleTemplateUpload = async (file: File) => {
     try {
       setErrorMsg('');
-      const isPdf = file.name.toLowerCase().endsWith('.pdf');
       const arrayBuffer = await file.arrayBuffer();
-      setTemplateBytes(arrayBuffer);
-      setTemplateFile(file);
+      const isPdf =
+        file.name.toLowerCase().endsWith('.pdf') ||
+        file.type === 'application/pdf' ||
+        CertificateGeneratorService.isPdfBytes(arrayBuffer);
 
       if (isPdf) {
+        const info = await CertificateGeneratorService.inspectPdfTemplate(arrayBuffer);
+        setTemplateBytes(arrayBuffer);
+        setTemplateFile(file);
         setTemplateType('pdf');
-        const pdfDataUrl = URL.createObjectURL(file);
+        setTemplateDimensions({ width: info.width, height: info.height });
+        setTemplateInfo(info);
+        // Always wrap in explicit application/pdf Blob so browser PDF viewer renders it even if file.type is empty/wrong
+        const pdfBlob = new Blob([arrayBuffer], { type: 'application/pdf' });
+        const pdfDataUrl = URL.createObjectURL(pdfBlob);
         setTemplateDataUrl(pdfDataUrl);
       } else {
-        setTemplateType('image');
         const url = URL.createObjectURL(file);
+        // Load image dimensions upfront so preview container immediately matches exact aspect ratio
+        const dims = await new Promise<{ width: number; height: number }>((resolve, reject) => {
+          const img = new Image();
+          img.onload = () =>
+            resolve({
+              width: img.naturalWidth || img.width || 1920,
+              height: img.naturalHeight || img.height || 1080,
+            });
+          img.onerror = () => reject(new Error('Could not read image dimensions.'));
+          img.src = url;
+        });
+        const orientation = CertificateGeneratorService.getOrientation(dims.width, dims.height);
+        setTemplateBytes(arrayBuffer);
+        setTemplateFile(file);
+        setTemplateType('image');
+        setTemplateDimensions(dims);
+        setTemplateInfo({
+          type: 'image',
+          width: dims.width,
+          height: dims.height,
+          rotation: 0,
+          pageCount: 1,
+          orientation,
+          pageSizeLabel: `${orientation} Image`,
+        });
         setTemplateDataUrl(url);
       }
     } catch (err: any) {
@@ -335,7 +378,7 @@ export const CertificateGeneratorPage: React.FC = () => {
                 </div>
                 <div>
                   <h2 className="font-semibold text-slate-200">1. Certificate Template</h2>
-                  <p className="text-xs text-slate-400">PNG, JPG, or PDF file</p>
+                  <p className="text-xs text-slate-400">Any size PNG, JPG, WebP, or PDF file</p>
                 </div>
               </div>
               {templateFile && (
@@ -351,16 +394,16 @@ export const CertificateGeneratorPage: React.FC = () => {
                 <span className="text-sm font-medium text-slate-300 group-hover:text-cyan-300">
                   Click or drag certificate template here
                 </span>
-                <span className="text-xs text-slate-500 mt-1">Supports PNG, JPG, or PDF</span>
+                <span className="text-xs text-slate-500 mt-1">Supports A4, Letter, Landscape, Portrait &amp; custom sizes</span>
                 <input
                   type="file"
-                  accept="image/png, image/jpeg, image/jpg, application/pdf"
+                  accept="image/*,.pdf,application/pdf"
                   onChange={(e) => e.target.files?.[0] && handleTemplateUpload(e.target.files[0])}
                   className="hidden"
                 />
               </label>
             ) : (
-              <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 flex items-center justify-between">
+              <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 flex items-center justify-between gap-2">
                 <div className="flex items-center gap-3 truncate">
                   <div className="p-2 rounded-lg bg-slate-800 text-slate-300 shrink-0">
                     <FileText className="h-5 w-5" />
@@ -369,6 +412,14 @@ export const CertificateGeneratorPage: React.FC = () => {
                     <p className="text-sm font-medium text-slate-200 truncate">{templateFile.name}</p>
                     <p className="text-xs text-slate-500">
                       {(templateFile.size / 1024).toFixed(1)} KB • {templateType.toUpperCase()}
+                      {templateInfo && (
+                        <>
+                          {' '}• {templateInfo.pageSizeLabel} ({Math.round(templateInfo.width)} × {Math.round(templateInfo.height)}
+                          {templateInfo.type === 'pdf' ? ' pt' : ' px'})
+                          {templateInfo.rotation > 0 ? ` • Rotated ${templateInfo.rotation}°` : ''}
+                          {templateInfo.pageCount > 1 ? ` • ${templateInfo.pageCount} pages (using page 1)` : ''}
+                        </>
+                      )}
                     </p>
                   </div>
                 </div>
@@ -376,7 +427,7 @@ export const CertificateGeneratorPage: React.FC = () => {
                   Change
                   <input
                     type="file"
-                    accept="image/png, image/jpeg, image/jpg, application/pdf"
+                    accept="image/*,.pdf,application/pdf"
                     onChange={(e) => e.target.files?.[0] && handleTemplateUpload(e.target.files[0])}
                     className="hidden"
                   />
@@ -690,19 +741,67 @@ export const CertificateGeneratorPage: React.FC = () => {
             </div>
 
             {/* Template Container Canvas */}
-            <div className="relative w-full flex items-center justify-center bg-slate-950 border border-slate-800/80 rounded-xl p-2 overflow-hidden min-h-[350px] select-none">
+            <div className="relative w-full flex flex-col items-center justify-center bg-slate-950 border border-slate-800/80 rounded-xl p-2 sm:p-4 overflow-hidden min-h-[350px] select-none gap-2">
+              {templateInfo && (
+                <div className="w-full flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 px-1">
+                  <span>
+                    Detected: <strong className="text-slate-200">{templateInfo.pageSizeLabel}</strong>{' '}
+                    ({Math.round(templateInfo.width)} × {Math.round(templateInfo.height)}
+                    {templateInfo.type === 'pdf' ? ' pt' : ' px'})
+                    {templateInfo.rotation > 0 ? ` • Normalized from ${templateInfo.rotation}° rotation` : ''}
+                  </span>
+                  {templateType === 'pdf' && templateDataUrl && (
+                    <a
+                      href={templateDataUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-cyan-400 hover:text-cyan-300 underline"
+                    >
+                      Open PDF in new tab
+                    </a>
+                  )}
+                </div>
+              )}
               <div
                 ref={previewContainerRef}
                 onClick={handlePreviewClick}
-                className="relative w-full max-w-3xl aspect-[16/10] bg-slate-900 rounded-lg overflow-hidden shadow-2xl cursor-crosshair border border-slate-800/60"
+                style={{
+                  aspectRatio: `${templateDimensions.width || 16} / ${templateDimensions.height || 10}`,
+                  width: '100%',
+                  maxWidth: `min(100%, ${Math.max(
+                    260,
+                    Math.round(((templateDimensions.width || 16) / (templateDimensions.height || 10)) * 560)
+                  )}px)`,
+                }}
+                className="relative mx-auto bg-white rounded-lg overflow-hidden shadow-2xl cursor-crosshair border border-slate-700/80"
               >
                 {templateType === 'image' && templateDataUrl ? (
                   <img
                     ref={templateImageRef}
                     src={templateDataUrl}
                     alt="Certificate Template"
-                    className="w-full h-full object-contain pointer-events-none"
+                    onLoad={(e) => {
+                      const img = e.currentTarget;
+                      if (img.naturalWidth && img.naturalHeight) {
+                        setTemplateDimensions((prev) =>
+                          prev.width === img.naturalWidth && prev.height === img.naturalHeight
+                            ? prev
+                            : { width: img.naturalWidth, height: img.naturalHeight }
+                        );
+                      }
+                    }}
+                    className="w-full h-full object-fill pointer-events-none select-none"
                   />
+                ) : templateType === 'pdf' && templateDataUrl ? (
+                  <>
+                    <iframe
+                      title="PDF Certificate Template Preview"
+                      src={`${templateDataUrl}#page=1&toolbar=0&navpanes=0&scrollbar=0&view=Fit`}
+                      className="w-full h-full border-0 pointer-events-none bg-white"
+                    />
+                    {/* Transparent click layer so clicks always move the selected text field */}
+                    <div className="absolute inset-0 bg-transparent" />
+                  </>
                 ) : (
                   <div className="w-full h-full flex flex-col items-center justify-center bg-slate-950 text-slate-400 p-6 text-center">
                     <FileText className="h-16 w-16 text-cyan-500/40 mb-3" />

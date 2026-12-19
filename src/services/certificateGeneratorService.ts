@@ -1,7 +1,17 @@
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { PDFDocument, StandardFonts, rgb, degrees } from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
 import JSZip from 'jszip';
 import { getFontById, CertificateFont } from '../utils/certificateFonts';
+
+export interface TemplateInfo {
+  type: 'pdf' | 'image';
+  width: number;
+  height: number;
+  rotation: number;
+  pageCount: number;
+  pageSizeLabel: string;
+  orientation: 'Landscape' | 'Portrait' | 'Square';
+}
 
 export interface TextFieldConfig {
   id: string;
@@ -106,6 +116,172 @@ export class CertificateGeneratorService {
   }
 
   /**
+   * Detect whether raw bytes represent a PDF file (checks %PDF- magic header within first 1024 bytes)
+   */
+  static isPdfBytes(bytes: ArrayBuffer): boolean {
+    const view = new Uint8Array(bytes, 0, Math.min(bytes.byteLength, 1024));
+    // Look for "%PDF-" (0x25 0x50 0x44 0x46 0x2D)
+    for (let i = 0; i <= view.length - 5; i++) {
+      if (
+        view[i] === 0x25 &&
+        view[i + 1] === 0x50 &&
+        view[i + 2] === 0x44 &&
+        view[i + 3] === 0x46 &&
+        view[i + 4] === 0x2d
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Detect image format from magic bytes first, falling back to MIME type
+   */
+  static detectImageFormat(bytes: ArrayBuffer, mimeType = ''): 'png' | 'jpg' | 'other' {
+    const view = new Uint8Array(bytes, 0, Math.min(bytes.byteLength, 12));
+    // PNG: 89 50 4E 47
+    if (view.length >= 4 && view[0] === 0x89 && view[1] === 0x50 && view[2] === 0x4e && view[3] === 0x47) {
+      return 'png';
+    }
+    // JPEG: FF D8 FF
+    if (view.length >= 3 && view[0] === 0xff && view[1] === 0xd8 && view[2] === 0xff) {
+      return 'jpg';
+    }
+    const lowerMime = mimeType.toLowerCase();
+    if (lowerMime.includes('png')) return 'png';
+    if (lowerMime.includes('jpeg') || lowerMime.includes('jpg')) return 'jpg';
+    return 'other';
+  }
+
+  /**
+   * Convert non-PNG/JPEG image bytes (WebP, GIF, BMP, SVG, etc.) to PNG bytes via Canvas
+   */
+  static async convertImageBytesToPng(bytes: ArrayBuffer, mimeType = ''): Promise<ArrayBuffer> {
+    if (typeof document === 'undefined') {
+      throw new Error('Unsupported image format. Please use PNG or JPG.');
+    }
+    const blob = new Blob([bytes], { type: mimeType || 'image/png' });
+    const url = URL.createObjectURL(blob);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('Could not decode image template.'));
+        el.src = url;
+      });
+      const canvas = document.createElement('canvas');
+      canvas.width = img.naturalWidth || img.width;
+      canvas.height = img.naturalHeight || img.height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Canvas context unavailable for image conversion.');
+      ctx.drawImage(img, 0, 0);
+      const pngBlob = await new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('PNG conversion failed.'))), 'image/png');
+      });
+      return await pngBlob.arrayBuffer();
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  /**
+   * Compute orientation label from dimensions
+   */
+  static getOrientation(width: number, height: number): 'Landscape' | 'Portrait' | 'Square' {
+    const ratio = width / (height || 1);
+    if (Math.abs(ratio - 1) < 0.05) return 'Square';
+    return width > height ? 'Landscape' : 'Portrait';
+  }
+
+  /**
+   * Recognize common standard PDF/print page sizes (in PDF points, 1 pt = 1/72 in)
+   */
+  static detectPageSizeLabel(widthPt: number, heightPt: number): string {
+    const shortSide = Math.min(widthPt, heightPt);
+    const longSide = Math.max(widthPt, heightPt);
+    const orientation = this.getOrientation(widthPt, heightPt);
+    const tol = 10; // ±10 pt tolerance for exports/rounding
+
+    const knownSizes: Array<{ name: string; w: number; h: number }> = [
+      { name: 'A5', w: 419.53, h: 595.28 },
+      { name: 'A4', w: 595.28, h: 841.89 },
+      { name: 'A3', w: 841.89, h: 1190.55 },
+      { name: 'A2', w: 1190.55, h: 1683.78 },
+      { name: 'B5', w: 498.9, h: 708.66 },
+      { name: 'B4', w: 708.66, h: 1000.63 },
+      { name: 'Letter', w: 612, h: 792 },
+      { name: 'Legal', w: 612, h: 1008 },
+      { name: 'Tabloid', w: 792, h: 1224 },
+      { name: 'Executive', w: 522, h: 756 },
+    ];
+
+    for (const s of knownSizes) {
+      if (Math.abs(shortSide - s.w) <= tol && Math.abs(longSide - s.h) <= tol) {
+        return `${s.name} ${orientation}`;
+      }
+    }
+
+    const ratio = longSide / (shortSide || 1);
+    if (Math.abs(ratio - 1) < 0.05) return 'Square';
+    if (Math.abs(ratio - 16 / 9) < 0.05) return `16:9 ${orientation}`;
+    if (Math.abs(ratio - 4 / 3) < 0.05) return `4:3 ${orientation}`;
+    return `Custom ${orientation}`;
+  }
+
+  /**
+   * Read the visible bounding box and normalized rotation of a PDF page
+   */
+  private static getVisiblePageGeometry(sourcePage: any) {
+    const mediaBox = sourcePage.getMediaBox();
+    const cropBox = sourcePage.getCropBox ? sourcePage.getCropBox() : mediaBox;
+
+    // Intersect CropBox with MediaBox if valid, otherwise fall back to MediaBox
+    const left = Math.max(mediaBox.x, cropBox.x);
+    const bottom = Math.max(mediaBox.y, cropBox.y);
+    const right = Math.min(mediaBox.x + mediaBox.width, cropBox.x + cropBox.width);
+    const top = Math.min(mediaBox.y + mediaBox.height, cropBox.y + cropBox.height);
+
+    const hasValidCrop = right - left > 1 && top - bottom > 1;
+    const box = hasValidCrop
+      ? { x: left, y: bottom, width: right - left, height: top - bottom }
+      : { x: mediaBox.x, y: mediaBox.y, width: mediaBox.width, height: mediaBox.height };
+
+    const rawAngle = sourcePage.getRotation ? sourcePage.getRotation().angle : 0;
+    const rotation = ((Math.round(rawAngle / 90) * 90) % 360 + 360) % 360;
+    const isSwapped = rotation === 90 || rotation === 270;
+
+    return {
+      box,
+      rotation,
+      visibleWidth: isSwapped ? box.height : box.width,
+      visibleHeight: isSwapped ? box.width : box.height,
+    };
+  }
+
+  /**
+   * Inspect a PDF template buffer to detect its visible dimensions, orientation, rotation, and page count
+   */
+  static async inspectPdfTemplate(templateBytes: ArrayBuffer): Promise<TemplateInfo> {
+    const sourcePdf = await PDFDocument.load(templateBytes.slice(0), { ignoreEncryption: true });
+    const pageCount = sourcePdf.getPageCount();
+    if (pageCount === 0) {
+      throw new Error('The uploaded PDF file contains no pages.');
+    }
+    const firstPage = sourcePdf.getPage(0);
+    const { visibleWidth, visibleHeight, rotation } = this.getVisiblePageGeometry(firstPage);
+    return {
+      type: 'pdf',
+      width: visibleWidth,
+      height: visibleHeight,
+      rotation,
+      pageCount,
+      orientation: this.getOrientation(visibleWidth, visibleHeight),
+      pageSizeLabel: this.detectPageSizeLabel(visibleWidth, visibleHeight),
+    };
+  }
+
+  /**
    * Generate a single PDF document overlaying text configurations onto template bytes
    */
   static async generateSinglePDF(
@@ -122,19 +298,69 @@ export class CertificateGeneratorService {
     let height: number;
 
     if (templateType === 'pdf') {
-      const sourcePdf = await PDFDocument.load(templateBytes);
+      const sourcePdf = await PDFDocument.load(templateBytes.slice(0), { ignoreEncryption: true });
+      if (sourcePdf.getPageCount() === 0) {
+        throw new Error('The uploaded PDF template has no pages.');
+      }
       pdfDoc = await PDFDocument.create();
-      const [copiedPage] = await pdfDoc.copyPages(sourcePdf, [0]);
-      page = pdfDoc.addPage(copiedPage);
-      width = page.getWidth();
-      height = page.getHeight();
+      const sourcePage = sourcePdf.getPage(0);
+      const { box, rotation, visibleWidth, visibleHeight } = this.getVisiblePageGeometry(sourcePage);
+
+      width = visibleWidth;
+      height = visibleHeight;
+      page = pdfDoc.addPage([width, height]);
+
+      // Embed the visible CropBox region and normalize rotation so (0,0)-(width,height) is always upright
+      const embeddedPage = await pdfDoc.embedPage(sourcePage, {
+        left: box.x,
+        bottom: box.y,
+        right: box.x + box.width,
+        top: box.y + box.height,
+      });
+
+      if (rotation === 90) {
+        page.drawPage(embeddedPage, {
+          x: 0,
+          y: box.width,
+          width: box.width,
+          height: box.height,
+          rotate: degrees(-90),
+        });
+      } else if (rotation === 180) {
+        page.drawPage(embeddedPage, {
+          x: box.width,
+          y: box.height,
+          width: box.width,
+          height: box.height,
+          rotate: degrees(180),
+        });
+      } else if (rotation === 270) {
+        page.drawPage(embeddedPage, {
+          x: box.height,
+          y: 0,
+          width: box.width,
+          height: box.height,
+          rotate: degrees(90),
+        });
+      } else {
+        page.drawPage(embeddedPage, {
+          x: 0,
+          y: 0,
+          width: box.width,
+          height: box.height,
+        });
+      }
     } else {
       pdfDoc = await PDFDocument.create();
+      const format = this.detectImageFormat(templateBytes, mimeType);
       let image: any;
-      if (mimeType.includes('png')) {
+      if (format === 'png') {
         image = await pdfDoc.embedPng(templateBytes);
-      } else {
+      } else if (format === 'jpg') {
         image = await pdfDoc.embedJpg(templateBytes);
+      } else {
+        const pngBytes = await this.convertImageBytesToPng(templateBytes, mimeType);
+        image = await pdfDoc.embedPng(pngBytes);
       }
       width = image.width;
       height = image.height;
@@ -338,6 +564,14 @@ export class CertificateGeneratorService {
       }
     }
 
+    // Normalize non-PNG/JPG image templates once before the batch loop
+    let normalizedTemplateBytes = templateBytes;
+    let normalizedMimeType = mimeType;
+    if (templateType === 'image' && this.detectImageFormat(templateBytes, mimeType) === 'other') {
+      normalizedTemplateBytes = await this.convertImageBytesToPng(templateBytes, mimeType);
+      normalizedMimeType = 'image/png';
+    }
+
     for (let i = 0; i < rawRows.length; i++) {
       const row = rawRows[i];
       const participantName = String(row[nameColumn] || `Participant_${i + 1}`).trim();
@@ -345,9 +579,9 @@ export class CertificateGeneratorService {
       const email = emailColumn ? String(row[emailColumn] || '').trim() : '';
 
       const pdfBytes = await this.generateSinglePDF(
-        templateBytes,
+        normalizedTemplateBytes,
         templateType,
-        mimeType,
+        normalizedMimeType,
         fieldConfigs,
         row,
         fontBytesMap
