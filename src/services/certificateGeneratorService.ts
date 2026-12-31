@@ -308,82 +308,106 @@ export class CertificateGeneratorService {
   }
 
   /**
-   * Render a list of text fields onto a single pdf-lib page (uses high-DPI Canvas overlay when Devanagari/Marathi is present)
+   * Map a bottom-left anchor (vx, vy) in upright visual page space onto the raw unrotated PDF page coordinate space.
+   * This allows editing existing PDF pages IN-PLACE without calling embedPage(), preserving shared fonts/images and original file size.
+   */
+  private static mapVisualToPage(
+    vx: number,
+    vy: number,
+    box: { x: number; y: number; width: number; height: number },
+    rotation: number
+  ): { x: number; y: number; rotate?: ReturnType<typeof degrees> } {
+    if (rotation === 90) {
+      return { x: box.x + (box.width - vy), y: box.y + vx, rotate: degrees(90) };
+    }
+    if (rotation === 180) {
+      return { x: box.x + (box.width - vx), y: box.y + (box.height - vy), rotate: degrees(180) };
+    }
+    if (rotation === 270) {
+      return { x: box.x + vy, y: box.y + (box.height - vx), rotate: degrees(-90) };
+    }
+    return { x: box.x + vx, y: box.y + vy };
+  }
+
+  /**
+   * Render a single Devanagari/Marathi text field into a tightly cropped high-DPI PNG (instead of a full-page transparent image)
+   * and cache the embedded PNG image across pages so multi-page PDFs stay tiny and print fast.
+   */
+  private static async getCroppedCanvasTextImage(
+    pdfDoc: PDFDocument,
+    textValue: string,
+    effectiveFontSize: number,
+    fontCssFamily: string,
+    fontColor: string,
+    fontStyle: 'normal' | 'bold' | 'italic',
+    canvasImageCache: Map<string, { image: any; widthPt: number; heightPt: number; padXPt: number }>
+  ): Promise<{ image: any; widthPt: number; heightPt: number; padXPt: number } | null> {
+    if (typeof document === 'undefined') return null;
+
+    const cacheKey = `${textValue}|${fontCssFamily}|${effectiveFontSize.toFixed(2)}|${fontColor}|${fontStyle}`;
+    const cached = canvasImageCache.get(cacheKey);
+    if (cached) return cached;
+
+    const scale = 2; // Crisp ~150-200+ DPI text without huge raster bloat
+    const fontStyleStr = fontStyle === 'bold' ? 'bold ' : fontStyle === 'italic' ? 'italic ' : '';
+    const fontSpec = `${fontStyleStr}${effectiveFontSize}px ${fontCssFamily}, 'Baloo 2', 'Rozha One', 'Yatra One', 'Tiro Devanagari Marathi', sans-serif`;
+
+    // Measure text bounds first so the PNG only covers the tiny text strip (not the whole page!)
+    const measureCanvas = document.createElement('canvas');
+    const mctx = measureCanvas.getContext('2d');
+    if (!mctx) return null;
+    mctx.font = fontSpec;
+    const metrics = mctx.measureText(textValue);
+
+    const padXPt = Math.max(4, effectiveFontSize * 0.25);
+    const padYPt = Math.max(4, effectiveFontSize * 0.35);
+    const measuredWidth = Math.max(1, metrics.width);
+    const widthPt = measuredWidth + padXPt * 2;
+    const heightPt = effectiveFontSize * 1.45 + padYPt * 2;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(2, Math.ceil(widthPt * scale));
+    canvas.height = Math.max(2, Math.ceil(heightPt * scale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    ctx.scale(scale, scale);
+    ctx.font = fontSpec;
+    ctx.fillStyle = fontColor || '#000000';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(textValue, widthPt / 2, heightPt / 2);
+
+    const dataUrl = canvas.toDataURL('image/png');
+    const pngBytes = await fetch(dataUrl).then((r) => r.arrayBuffer());
+    const image = await pdfDoc.embedPng(pngBytes);
+
+    const entry = { image, widthPt, heightPt, padXPt };
+    canvasImageCache.set(cacheKey, entry);
+    return entry;
+  }
+
+  /**
+   * Render a list of text fields onto a single pdf-lib page.
+   * Uses native vector PDF text for Latin/English, and tightly-cropped cached PNGs ONLY for fields with Devanagari/Marathi.
    */
   private static async renderFieldsOnPage(
     pdfDoc: PDFDocument,
     page: any,
-    width: number,
-    height: number,
+    visibleWidth: number,
+    visibleHeight: number,
+    box: { x: number; y: number; width: number; height: number },
+    rotation: number,
     fieldsForPage: TextFieldConfig[],
     rowData: Record<string, any>,
     fontCache: Record<string, any>,
+    canvasImageCache: Map<string, { image: any; widthPt: number; heightPt: number; padXPt: number }>,
     fontBytesMap?: Map<string, ArrayBuffer>
   ): Promise<void> {
     if (fieldsForPage.length === 0) return;
 
-    const resolutionScale = width / 1000;
+    const resolutionScale = visibleWidth / 1000;
 
-    // Check if any text field on this page contains Devanagari/Marathi characters or uses a Marathi font
-    const hasDevanagari = fieldsForPage.some((field) => {
-      const textValue = field.isCustomText
-        ? field.customValue || ''
-        : String(rowData[field.columnKey] || '').trim();
-      const fontConfig = getFontById(field.fontFamily || 'great_vibes');
-      return this.containsDevanagari(textValue) || fontConfig.category === 'marathi';
-    });
-
-    // If Devanagari text is present, render via high-DPI HTML Canvas overlay for 100% PERFECT Devanagari ligatures
-    if (hasDevanagari && typeof document !== 'undefined') {
-      const scale = 2; // 2x scale for 300+ DPI razor-sharp output
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.round(width * scale);
-      canvas.height = Math.round(height * scale);
-      const ctx = canvas.getContext('2d');
-
-      if (ctx) {
-        ctx.scale(scale, scale);
-
-        for (const field of fieldsForPage) {
-          const textValue = field.isCustomText
-            ? field.customValue || ''
-            : String(rowData[field.columnKey] || '').trim();
-
-          if (!textValue) continue;
-
-          const fontConfig = getFontById(field.fontFamily || 'great_vibes');
-          const baseFontSize = field.fontSize || 32;
-          const effectiveFontSize = Math.max(6, baseFontSize * resolutionScale);
-
-          const fontStyleStr =
-            field.fontStyle === 'bold' ? 'bold ' : field.fontStyle === 'italic' ? 'italic ' : '';
-
-          ctx.font = `${fontStyleStr}${effectiveFontSize}px ${fontConfig.cssFamily}, 'Baloo 2', 'Rozha One', 'Yatra One', 'Tiro Devanagari Marathi', sans-serif`;
-          ctx.fillStyle = field.fontColor || '#000000';
-          ctx.textAlign = field.alignment || 'center';
-          ctx.textBaseline = 'middle';
-
-          const x = (field.xPercent / 100) * width;
-          const y = (field.yPercent / 100) * height;
-
-          ctx.fillText(textValue, x, y);
-        }
-
-        const overlayDataUrl = canvas.toDataURL('image/png');
-        const overlayBytes = await fetch(overlayDataUrl).then((r) => r.arrayBuffer());
-        const overlayImage = await pdfDoc.embedPng(overlayBytes);
-        page.drawImage(overlayImage, {
-          x: 0,
-          y: 0,
-          width,
-          height,
-        });
-
-        return;
-      }
-    }
-
-    // Standard pdf-lib embedding for non-Devanagari / English text
     for (const field of fieldsForPage) {
       const textValue = field.isCustomText
         ? field.customValue || ''
@@ -392,8 +416,47 @@ export class CertificateGeneratorService {
       if (!textValue) continue;
 
       const fontConfig = getFontById(field.fontFamily || 'great_vibes');
-      const cacheKey = fontConfig.id + '_' + field.fontStyle;
+      const baseFontSize = field.fontSize || 32;
+      const effectiveFontSize = Math.max(6, baseFontSize * resolutionScale);
+      const needsCanvasShaping =
+        this.containsDevanagari(textValue) || fontConfig.category === 'marathi';
 
+      if (needsCanvasShaping && typeof document !== 'undefined') {
+        const rendered = await this.getCroppedCanvasTextImage(
+          pdfDoc,
+          textValue,
+          effectiveFontSize,
+          fontConfig.cssFamily,
+          field.fontColor || '#000000',
+          field.fontStyle || 'normal',
+          canvasImageCache
+        );
+        if (rendered) {
+          const cx = (field.xPercent / 100) * visibleWidth;
+          const cy = visibleHeight - (field.yPercent / 100) * visibleHeight;
+
+          let vx = cx - rendered.widthPt / 2;
+          if (field.alignment === 'left') {
+            vx = cx - rendered.padXPt;
+          } else if (field.alignment === 'right') {
+            vx = cx - rendered.widthPt + rendered.padXPt;
+          }
+          const vy = cy - rendered.heightPt / 2;
+
+          const pos = this.mapVisualToPage(vx, vy, box, rotation);
+          page.drawImage(rendered.image, {
+            x: pos.x,
+            y: pos.y,
+            width: rendered.widthPt,
+            height: rendered.heightPt,
+            ...(pos.rotate ? { rotate: pos.rotate } : {}),
+          });
+          continue;
+        }
+      }
+
+      // Standard crisp vector PDF text embedding (tiny size, instant printing!)
+      const cacheKey = fontConfig.id + '_' + field.fontStyle;
       if (!fontCache[cacheKey]) {
         if (fontConfig.ttfUrl) {
           try {
@@ -412,35 +475,34 @@ export class CertificateGeneratorService {
       }
 
       const font = fontCache[cacheKey];
-      const baseFontSize = field.fontSize || 32;
-      const effectiveFontSize = Math.max(6, baseFontSize * resolutionScale);
-
       const textWidth = font.widthOfTextAtSize(textValue, effectiveFontSize);
       const color = this.hexToRgb(field.fontColor || '#000000');
 
-      let x = (field.xPercent / 100) * width;
+      let vx = (field.xPercent / 100) * visibleWidth;
       // Use exact cap/ascent height (without descender) so vertical center matches preview DOM & Canvas overlay
       const capHeight = font.heightAtSize(effectiveFontSize, { descender: false });
-      let y = height - (field.yPercent / 100) * height - capHeight / 2;
+      const vy = visibleHeight - (field.yPercent / 100) * visibleHeight - capHeight / 2;
 
       if (field.alignment === 'center') {
-        x = x - textWidth / 2;
+        vx = vx - textWidth / 2;
       } else if (field.alignment === 'right') {
-        x = x - textWidth;
+        vx = vx - textWidth;
       }
 
+      const pos = this.mapVisualToPage(vx, vy, box, rotation);
       page.drawText(textValue, {
-        x,
-        y,
+        x: pos.x,
+        y: pos.y,
         size: effectiveFontSize,
         font,
         color,
+        ...(pos.rotate ? { rotate: pos.rotate } : {}),
       });
     }
   }
 
   /**
-   * Generate a single PDF document (preserving all pages for multi-page PDF templates)
+   * Generate a single PDF document (edits PDF templates IN-PLACE to preserve original file size & fast printing!)
    */
   static async generateSinglePDF(
     templateBytes: ArrayBuffer,
@@ -450,80 +512,63 @@ export class CertificateGeneratorService {
     rowData: Record<string, any>,
     fontBytesMap?: Map<string, ArrayBuffer>
   ): Promise<Uint8Array> {
-    const pdfDoc = await PDFDocument.create();
-    pdfDoc.registerFontkit(fontkit);
     const fontCache: Record<string, any> = {};
+    const canvasImageCache = new Map<
+      string,
+      { image: any; widthPt: number; heightPt: number; padXPt: number }
+    >();
 
     if (templateType === 'pdf') {
-      const sourcePdf = await PDFDocument.load(templateBytes.slice(0), { ignoreEncryption: true });
-      const pageCount = sourcePdf.getPageCount();
+      // Load the original PDF directly and edit pages IN-PLACE (zero resource/font/image duplication across pages!)
+      const pdfDoc = await PDFDocument.load(templateBytes.slice(0), { ignoreEncryption: true });
+      const pageCount = pdfDoc.getPageCount();
       if (pageCount === 0) {
         throw new Error('The uploaded PDF template has no pages.');
       }
 
+      pdfDoc.registerFontkit(fontkit);
+
+      // Two tiny shared streams (q / Q) to safely isolate each page's original graphics state before appending text
+      const qRef = pdfDoc.context.register(pdfDoc.context.stream('q\n'));
+      const QRef = pdfDoc.context.register(pdfDoc.context.stream('\nQ\n'));
+
       for (let i = 0; i < pageCount; i++) {
         const currentPageNumber = i + 1;
-        const sourcePage = sourcePdf.getPage(i);
-        const { box, rotation, visibleWidth, visibleHeight } = this.getVisiblePageGeometry(sourcePage);
-
-        const page = pdfDoc.addPage([visibleWidth, visibleHeight]);
-
-        // Embed the visible CropBox region and normalize rotation so (0,0)-(visibleWidth,visibleHeight) is always upright
-        const embeddedPage = await pdfDoc.embedPage(sourcePage, {
-          left: box.x,
-          bottom: box.y,
-          right: box.x + box.width,
-          top: box.y + box.height,
-        });
-
-        if (rotation === 90) {
-          page.drawPage(embeddedPage, {
-            x: 0,
-            y: box.width,
-            width: box.width,
-            height: box.height,
-            rotate: degrees(-90),
-          });
-        } else if (rotation === 180) {
-          page.drawPage(embeddedPage, {
-            x: box.width,
-            y: box.height,
-            width: box.width,
-            height: box.height,
-            rotate: degrees(180),
-          });
-        } else if (rotation === 270) {
-          page.drawPage(embeddedPage, {
-            x: box.height,
-            y: 0,
-            width: box.width,
-            height: box.height,
-            rotate: degrees(90),
-          });
-        } else {
-          page.drawPage(embeddedPage, {
-            x: 0,
-            y: 0,
-            width: box.width,
-            height: box.height,
-          });
-        }
-
         const fieldsForPage = fieldConfigs.filter(
           (f) => (f.pageNumber ?? 0) === 0 || f.pageNumber === currentPageNumber
         );
+        if (fieldsForPage.length === 0) continue;
+
+        const page = pdfDoc.getPage(i);
+        const { box, rotation, visibleWidth, visibleHeight } = this.getVisiblePageGeometry(page);
+
+        // Isolate existing page graphics state so appended text is never clipped or transformed by source streams
+        try {
+          page.node.wrapContentStreams(qRef, QRef);
+        } catch {
+          // Safe fallback if page has no existing content stream
+        }
+
         await this.renderFieldsOnPage(
           pdfDoc,
           page,
           visibleWidth,
           visibleHeight,
+          box,
+          rotation,
           fieldsForPage,
           rowData,
           fontCache,
+          canvasImageCache,
           fontBytesMap
         );
       }
+
+      return await pdfDoc.save({ useObjectStreams: true });
     } else {
+      const pdfDoc = await PDFDocument.create();
+      pdfDoc.registerFontkit(fontkit);
+
       const format = this.detectImageFormat(templateBytes, mimeType);
       let image: any;
       if (format === 'png') {
@@ -549,14 +594,17 @@ export class CertificateGeneratorService {
         page,
         width,
         height,
+        { x: 0, y: 0, width, height },
+        0,
         fieldConfigs,
         rowData,
         fontCache,
+        canvasImageCache,
         fontBytesMap
       );
-    }
 
-    return await pdfDoc.save();
+      return await pdfDoc.save({ useObjectStreams: true });
+    }
   }
 
   /**
