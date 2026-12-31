@@ -65,12 +65,14 @@ export const CertificateGeneratorPage: React.FC = () => {
   const [certIdColumn, setCertIdColumn] = useState<string>('');
   const [emailColumn, setEmailColumn] = useState<string>('');
 
-  // Field Configs
+  // Field Configs (defaults to Manual Text until an Excel/CSV file is uploaded)
   const [fieldConfigs, setFieldConfigs] = useState<TextFieldConfig[]>([
     {
       id: 'name',
       label: 'Participant Name',
       columnKey: '',
+      isCustomText: true,
+      customValue: '',
       pageNumber: 0,
       xPercent: 50,
       yPercent: 50,
@@ -241,11 +243,11 @@ export const CertificateGeneratorPage: React.FC = () => {
       setEmailColumn(autoEmail);
       setCertIdColumn(autoCertId);
 
-      // Update default field configs column keys
+      // Update default field configs to use Excel columns automatically on upload
       setFieldConfigs((prev) =>
         prev.map((f) => {
-          if (f.id === 'name') return { ...f, columnKey: autoName };
-          if (f.id === 'certId') return { ...f, columnKey: autoCertId };
+          if (f.id === 'name') return { ...f, isCustomText: false, columnKey: autoName };
+          if (f.id === 'certId') return { ...f, isCustomText: false, columnKey: autoCertId };
           return f;
         })
       );
@@ -329,6 +331,8 @@ export const CertificateGeneratorPage: React.FC = () => {
       id: newId,
       label: `Field ${fieldConfigs.length + 1}`,
       columnKey: parsedData?.headers[0] || '',
+      isCustomText: !parsedData,
+      customValue: '',
       pageNumber: 0,
       xPercent: 50,
       yPercent: 60,
@@ -351,6 +355,50 @@ export const CertificateGeneratorPage: React.FC = () => {
 
   // Active row data helper
   const currentRowData = parsedData?.rawRows[selectedRowIndex] || {};
+
+  // Single PDF Download (manual Custom Text mode, no Excel required)
+  const handleDownloadSinglePdf = async () => {
+    if (!templateBytes || !templateFile) {
+      setErrorMsg('Please upload a certificate template file.');
+      return;
+    }
+
+    try {
+      setIsGenerating(true);
+      setErrorMsg('');
+      setImportStatus('');
+
+      const pdfBytes = await CertificateGeneratorService.generateSinglePDF(
+        templateBytes,
+        templateType,
+        templateFile.type,
+        fieldConfigs,
+        {}
+      );
+
+      const firstManualText =
+        fieldConfigs.find((f) => f.isCustomText && (f.customValue || '').trim())?.customValue?.trim() ||
+        '';
+      const safeName = CertificateGeneratorService.sanitizeFilename(firstManualText || 'Certificate');
+      const buffer = pdfBytes.buffer.slice(
+        pdfBytes.byteOffset,
+        pdfBytes.byteOffset + pdfBytes.byteLength
+      ) as ArrayBuffer;
+      const blob = new Blob([buffer], { type: 'application/pdf' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${safeName}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch (err: any) {
+      setErrorMsg(`Generation failed: ${err.message}`);
+    } finally {
+      setIsGenerating(false);
+    }
+  };
 
   // Batch PDF Generation
   const handleBatchGenerate = async () => {
@@ -716,7 +764,7 @@ export const CertificateGeneratorPage: React.FC = () => {
             </p>
           </div>
 
-          {parsedData && templateFile && (
+          {parsedData && templateFile ? (
             <div className="flex items-center gap-3">
               <button
                 onClick={handleBatchGenerate}
@@ -736,7 +784,27 @@ export const CertificateGeneratorPage: React.FC = () => {
                 )}
               </button>
             </div>
-          )}
+          ) : templateFile ? (
+            <div className="flex items-center gap-3">
+              <button
+                onClick={handleDownloadSinglePdf}
+                disabled={isGenerating}
+                className="flex items-center gap-2 px-5 py-3 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-white font-semibold shadow-lg shadow-cyan-900/30 transition-all disabled:opacity-50"
+              >
+                {isGenerating ? (
+                  <>
+                    <Loader2 className="h-5 w-5 animate-spin" />
+                    <span>Generating PDF...</span>
+                  </>
+                ) : (
+                  <>
+                    <Download className="h-5 w-5" />
+                    <span>Download Single PDF</span>
+                  </>
+                )}
+              </button>
+            </div>
+          ) : null}
         </div>
       </div>
 
@@ -988,8 +1056,11 @@ export const CertificateGeneratorPage: React.FC = () => {
                   .map((field) => {
                   const isSelected = field.id === selectedFieldId;
                   const textValue = field.isCustomText
-                    ? field.customValue || ''
-                    : String(currentRowData[field.columnKey] || `[${field.label}]`).trim();
+                    ? (field.customValue || '').trim()
+                    : String(currentRowData[field.columnKey] || '').trim();
+                  const displayText = field.isCustomText
+                    ? textValue || 'Type text...'
+                    : textValue || `[${field.label}]`;
 
                   let alignClass = '-translate-x-1/2';
                   if (field.alignment === 'left') alignClass = 'translate-x-0';
@@ -1032,7 +1103,7 @@ export const CertificateGeneratorPage: React.FC = () => {
                           }}
                           className="whitespace-nowrap drop-shadow-sm"
                         >
-                          {textValue || `[${field.label}]`}
+                          {displayText}
                         </span>
 
                         {/* Field Badge Label */}
@@ -1107,9 +1178,86 @@ export const CertificateGeneratorPage: React.FC = () => {
               {/* Active Field Property Settings */}
               {selectedFieldConfig ? (
                 <div className="space-y-4 text-xs">
-                  {/* Field Label & Source */}
+                  {/* Data Source FIRST so manual typing never gets confused with Field Label */}
                   <div>
-                    <label className="text-slate-400 block mb-1">Field Label:</label>
+                    <label className="text-slate-400 block mb-1.5">Data Source:</label>
+                    <div className="grid grid-cols-2 gap-1.5 bg-slate-950 p-1 rounded-lg border border-slate-800 mb-2.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFieldConfigs((prev) =>
+                            prev.map((f) => {
+                              if (f.id !== selectedFieldId) return f;
+                              const isDefaultLabel =
+                                f.label === 'Participant Name' || /^Field \d+$/.test(f.label);
+                              const nextCustomValue =
+                                (f.customValue || '').trim() || isDefaultLabel
+                                  ? f.customValue || ''
+                                  : f.label;
+                              return { ...f, isCustomText: true, customValue: nextCustomValue };
+                            })
+                          );
+                        }}
+                        className={`px-2.5 py-1.5 rounded-md font-medium transition-all ${
+                          selectedFieldConfig.isCustomText
+                            ? 'bg-cyan-500 text-slate-950 font-semibold shadow-sm'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        Manual Text
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updateSelectedField('isCustomText', false)}
+                        className={`px-2.5 py-1.5 rounded-md font-medium transition-all ${
+                          !selectedFieldConfig.isCustomText
+                            ? 'bg-cyan-500 text-slate-950 font-semibold shadow-sm'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        Excel Column
+                      </button>
+                    </div>
+
+                    {selectedFieldConfig.isCustomText ? (
+                      <div>
+                        <label className="text-slate-300 font-medium block mb-1">
+                          Text / Name to Print:
+                        </label>
+                        <input
+                          type="text"
+                          value={selectedFieldConfig.customValue || ''}
+                          onChange={(e) => updateSelectedField('customValue', e.target.value)}
+                          placeholder="Type name or text here (e.g. SIDDHI)"
+                          className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-slate-100 focus:border-cyan-500 focus:outline-none"
+                        />
+                      </div>
+                    ) : (
+                      <div>
+                        <select
+                          value={selectedFieldConfig.columnKey}
+                          onChange={(e) => updateSelectedField('columnKey', e.target.value)}
+                          className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-slate-200 focus:border-cyan-500 focus:outline-none"
+                        >
+                          <option value="">(Select Column)</option>
+                          {parsedData?.headers.map((h) => (
+                            <option key={h} value={h}>
+                              {h}
+                            </option>
+                          ))}
+                        </select>
+                        {!parsedData && (
+                          <p className="text-[11px] text-amber-400/90 mt-1.5">
+                            Upload an Excel/CSV file above, or switch to Manual Text to type directly.
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Field Label (Tab Name) */}
+                  <div>
+                    <label className="text-slate-400 block mb-1">Field Label (Tab Name):</label>
                     <input
                       type="text"
                       value={selectedFieldConfig.label}
@@ -1143,54 +1291,6 @@ export const CertificateGeneratorPage: React.FC = () => {
                       </p>
                     </div>
                   )}
-
-                  {/* Excel Column vs Custom Text */}
-                  <div>
-                    <label className="text-slate-400 block mb-1">Data Source:</label>
-                    <div className="flex items-center gap-2 mb-2">
-                      <label className="flex items-center gap-1.5 text-slate-300 cursor-pointer">
-                        <input
-                          type="radio"
-                          checked={!selectedFieldConfig.isCustomText}
-                          onChange={() => updateSelectedField('isCustomText', false)}
-                          className="accent-cyan-500"
-                        />
-                        Excel Column
-                      </label>
-                      <label className="flex items-center gap-1.5 text-slate-300 cursor-pointer ml-3">
-                        <input
-                          type="radio"
-                          checked={!!selectedFieldConfig.isCustomText}
-                          onChange={() => updateSelectedField('isCustomText', true)}
-                          className="accent-cyan-500"
-                        />
-                        Custom Text
-                      </label>
-                    </div>
-
-                    {!selectedFieldConfig.isCustomText ? (
-                      <select
-                        value={selectedFieldConfig.columnKey}
-                        onChange={(e) => updateSelectedField('columnKey', e.target.value)}
-                        className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-slate-200 focus:border-cyan-500 focus:outline-none"
-                      >
-                        <option value="">(Select Column)</option>
-                        {parsedData?.headers.map((h) => (
-                          <option key={h} value={h}>
-                            {h}
-                          </option>
-                        ))}
-                      </select>
-                    ) : (
-                      <input
-                        type="text"
-                        value={selectedFieldConfig.customValue || ''}
-                        onChange={(e) => updateSelectedField('customValue', e.target.value)}
-                        placeholder="e.g. October 15, 2026"
-                        className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-slate-200 focus:border-cyan-500 focus:outline-none"
-                      />
-                    )}
-                  </div>
 
                   {/* Styling Controls */}
                   <div className="grid grid-cols-2 gap-3 pt-2">
